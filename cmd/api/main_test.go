@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"net"
 	"net/http"
 	"strings"
@@ -14,6 +15,8 @@ func setValidConfig(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://test:test@127.0.0.1:5432/testdb?sslmode=disable")
 	t.Setenv("HTTP_ADDR", "127.0.0.1:0")
 	t.Setenv("READY_TIMEOUT", "1s")
+	t.Setenv("OPERATOR_API_KEY", "test-only-operator-key-with-32-characters")
+	t.Setenv("REGISTRY_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
 }
 
 func TestRunRejectsMissingConfig(t *testing.T) {
@@ -39,7 +42,7 @@ func TestRunRejectsOccupiedAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer occupied.Close()
+	defer func() { _ = occupied.Close() }()
 	t.Setenv("HTTP_ADDR", occupied.Addr().String())
 	if err := run(context.Background()); err == nil || err.Error() != "cannot bind HTTP_ADDR" {
 		t.Fatalf("unexpected bind result: %v", err)
@@ -60,7 +63,9 @@ func TestServeReportsClosedListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listener.Close()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := serve(context.Background(), &http.Server{}, listener, time.Second); err == nil {
 		t.Fatal("closed listener was accepted")
 	}
@@ -72,7 +77,9 @@ func TestServeTreatsServerCloseAsClean(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := &http.Server{}
-	server.Close()
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := serve(context.Background(), server, listener, time.Second); err != nil {
 		t.Fatalf("closed server: %v", err)
 	}

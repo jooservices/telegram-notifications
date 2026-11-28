@@ -1,0 +1,149 @@
+//go:build integration
+
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/telegram-notifications/internal/registry"
+)
+
+func isolatedStore(t *testing.T) (*Store, *pgxpool.Pool) {
+	t.Helper()
+	dsn := os.Getenv("JOOTN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Fatal("JOOTN_TEST_DATABASE_URL is required")
+	}
+	admin, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	schema := fmt.Sprintf("jootn_registry_%d", time.Now().UnixNano())
+	quoted := pgx.Identifier{schema}.Sanitize()
+	if _, err := admin.Exec(context.Background(), "CREATE SCHEMA "+quoted); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), "DROP SCHEMA "+quoted+" CASCADE") })
+	settings, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(context.Background(), settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return New(pool), pool
+}
+
+func TestRegistryMigrationUpDownAndReadiness(t *testing.T) {
+	store, pool := isolatedStore(t)
+	ctx := context.Background()
+	if err := store.Ping(ctx); err == nil {
+		t.Fatal("unmigrated registry was ready")
+	}
+	for range 2 {
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal("idempotent migration:", err)
+		}
+	}
+	if err := store.Ping(ctx); err != nil {
+		t.Fatal("migrated registry is not ready:", err)
+	}
+	down, _ := migrations.ReadFile("schema_down.sql")
+	if _, err := pool.Exec(ctx, string(down)); err != nil {
+		t.Fatal("down migration:", err)
+	}
+	if err := store.Ping(ctx); err == nil {
+		t.Fatal("removed registry remained ready")
+	}
+	pool.Close()
+	if err := store.Ping(ctx); err == nil {
+		t.Fatal("closed database remained ready")
+	}
+}
+
+func TestRegistryStoreRejectsStaleChangesAndDuplicates(t *testing.T) {
+	store, pool := isolatedStore(t)
+	ctx := context.Background()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	identity := registry.BotIdentity{TelegramID: time.Now().UnixNano(), Username: "bot"}
+	bot, err := store.CreateBot(ctx, identity, []byte("encrypted-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateBot(ctx, identity, []byte("other")); !errors.Is(err, registry.ErrDuplicate) {
+		t.Fatalf("duplicate bot accepted: %v", err)
+	}
+	if _, err := store.GetBot(ctx, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, registry.ErrNotFound) {
+		t.Fatalf("missing bot: %v", err)
+	}
+	if _, err := store.ActiveBot(ctx, bot.ID); err != nil {
+		t.Fatalf("active bot unavailable: %v", err)
+	}
+	if _, err := store.ActiveBot(ctx, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, registry.ErrNotFound) {
+		t.Fatalf("missing active bot: %v", err)
+	}
+	chat := registry.ChatIdentity{ChatID: "-100123", Type: "channel"}
+	destination, err := store.CreateDestination(ctx, bot.ID, bot.Version, chat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateDestination(ctx, bot.ID, bot.Version, chat); !errors.Is(err, registry.ErrDuplicate) {
+		t.Fatalf("duplicate destination accepted: %v", err)
+	}
+	if _, err := store.CreateDestination(ctx, bot.ID, bot.Version+1, registry.ChatIdentity{ChatID: "-100124", Type: "channel"}); !errors.Is(err, registry.ErrChanged) {
+		t.Fatalf("stale destination accepted: %v", err)
+	}
+	if _, err := store.ActivateDestination(ctx, destination.ID, destination.Version, bot.Version+1, chat); !errors.Is(err, registry.ErrChanged) {
+		t.Fatalf("stale revalidation accepted: %v", err)
+	}
+	if _, err := store.ActivateRotation(ctx, bot.ID, bot.Version+1, identity, []byte("new")); !errors.Is(err, registry.ErrChanged) {
+		t.Fatalf("stale rotation accepted: %v", err)
+	}
+	if _, err := store.DisableDestination(ctx, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, registry.ErrNotFound) {
+		t.Fatalf("missing destination: %v", err)
+	}
+	if _, err := store.GetDestination(ctx, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, registry.ErrNotFound) {
+		t.Fatalf("missing destination read: %v", err)
+	}
+	if _, err := store.BeginRotation(ctx, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, registry.ErrNotFound) {
+		t.Fatalf("missing bot rotation: %v", err)
+	}
+	if _, err := store.DisableBot(ctx, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, registry.ErrNotFound) {
+		t.Fatalf("missing bot disable: %v", err)
+	}
+	if _, err := store.DisableBot(ctx, bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ActiveBot(ctx, bot.ID); !errors.Is(err, registry.ErrInactive) {
+		t.Fatalf("disabled bot active: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TABLE telegram_destinations`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BeginRotation(ctx, bot.ID); err == nil {
+		t.Fatal("rotation committed after dependent table failed")
+	}
+	if _, err := store.DisableBot(ctx, bot.ID); err == nil {
+		t.Fatal("disable committed after dependent table failed")
+	}
+	pool.Close()
+	if _, err := store.BeginRotation(ctx, bot.ID); err == nil {
+		t.Fatal("closed database accepted rotation")
+	}
+	if _, err := store.DisableBot(ctx, bot.ID); err == nil {
+		t.Fatal("closed database accepted disable")
+	}
+}

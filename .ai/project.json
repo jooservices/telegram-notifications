@@ -126,7 +126,9 @@
       ],
       "parallel": "",
       "expectedSeconds": 30,
-      "requiresServices": []
+      "requiresServices": [
+        "postgres"
+      ]
     }
   ],
   "testGlobs": [

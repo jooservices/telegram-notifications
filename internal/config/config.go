@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"net"
 	"net/url"
@@ -10,9 +11,11 @@ import (
 
 // Config is the validated runtime configuration for the API process.
 type Config struct {
-	ListenAddress string
-	DatabaseURL   string
-	ReadyTimeout  time.Duration
+	ListenAddress  string
+	DatabaseURL    string
+	ReadyTimeout   time.Duration
+	OperatorAPIKey string
+	RegistryKey    [32]byte
 }
 
 // Load validates the configuration before opening a listener or connection pool.
@@ -38,5 +41,16 @@ func Load() (Config, error) {
 			return Config{}, errors.New("READY_TIMEOUT must be greater than zero and at most 10s")
 		}
 	}
-	return Config{ListenAddress: address, DatabaseURL: dsn, ReadyTimeout: timeout}, nil
+	operatorKey := os.Getenv("OPERATOR_API_KEY")
+	if len(operatorKey) < 32 {
+		return Config{}, errors.New("OPERATOR_API_KEY must be at least 32 characters")
+	}
+	registryKey, err := base64.StdEncoding.DecodeString(os.Getenv("REGISTRY_ENCRYPTION_KEY"))
+	if err != nil || len(registryKey) != 32 {
+		return Config{}, errors.New("REGISTRY_ENCRYPTION_KEY must be base64 encoded 32 bytes")
+	}
+	var key [32]byte
+	copy(key[:], registryKey)
+	return Config{ListenAddress: address, DatabaseURL: dsn, ReadyTimeout: timeout,
+		OperatorAPIKey: operatorKey, RegistryKey: key}, nil
 }

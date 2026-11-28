@@ -1,12 +1,15 @@
 package config
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
 )
 
 func TestLoadDefaultsAndOverrides(t *testing.T) {
+	t.Setenv("OPERATOR_API_KEY", "test-only-operator-key-with-32-characters")
+	t.Setenv("REGISTRY_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
 	t.Setenv("DATABASE_URL", "postgres://test:test@localhost:5432/testdb?sslmode=disable")
 	t.Setenv("HTTP_ADDR", "")
 	t.Setenv("READY_TIMEOUT", "")
@@ -23,6 +26,8 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 }
 
 func TestLoadRejectsInvalidSettingsWithoutLeakingCredentials(t *testing.T) {
+	t.Setenv("OPERATOR_API_KEY", "test-only-operator-key-with-32-characters")
+	t.Setenv("REGISTRY_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
 	cases := []struct {
 		name, address, dsn, timeout string
 	}{
@@ -43,5 +48,23 @@ func TestLoadRejectsInvalidSettingsWithoutLeakingCredentials(t *testing.T) {
 				t.Fatalf("unsafe config error: %v", err)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsMissingOperatorAndEncryptionKeys(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://secret:secret@localhost/testdb")
+	t.Setenv("HTTP_ADDR", "127.0.0.1:8080")
+	t.Setenv("READY_TIMEOUT", "1s")
+	t.Setenv("OPERATOR_API_KEY", "short")
+	t.Setenv("REGISTRY_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("unsafe operator key error: %v", err)
+	}
+	t.Setenv("OPERATOR_API_KEY", "test-only-operator-key-with-32-characters")
+	for _, key := range []string{"not-base64", "c2hvcnQ="} {
+		t.Setenv("REGISTRY_ENCRYPTION_KEY", key)
+		if _, err := Load(); err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("unsafe encryption key error: %v", err)
+		}
 	}
 }

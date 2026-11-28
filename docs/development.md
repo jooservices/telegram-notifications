@@ -1,20 +1,30 @@
 # Local development
 
-The foundation uses Go 1.27.4 and PostgreSQL 18.7. Use a separate local development database and role; no production endpoint is needed. Set `DATABASE_URL` to a PostgreSQL URL with `sslmode` appropriate to the local database. Keep the URL out of shell history, logs and the repository.
+The service uses Go 1.27.4 and PostgreSQL 18.7. Use a separate local development database and role. Set `DATABASE_URL` to a PostgreSQL URL with `sslmode` appropriate to the local database. Keep the URL out of shell history, logs and the repository.
 
 Environment variables:
 
 | Name | Required | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | Yes | PostgreSQL connection URL for the API's readiness probe. |
+| `DATABASE_URL` | Yes | PostgreSQL connection URL for registry persistence and readiness. |
+| `OPERATOR_API_KEY` | Yes | Operator bearer key, at least 32 characters. Generate independently for each environment. |
+| `REGISTRY_ENCRYPTION_KEY` | Yes | Base64 encoded, 32-byte AES-GCM key for bot tokens. Back up securely; losing it makes registered tokens unreadable. |
 | `HTTP_ADDR` | No | Listen address; defaults to `127.0.0.1:8080`. |
 | `READY_TIMEOUT` | No | Per-request dependency timeout; defaults to `2s`, max `10s`. |
 | `JOOTN_TEST_DATABASE_URL` | For integration tests | URL of an isolated test database. |
 | `SMOKE_PORT` | For smoke override | Local HTTP port, default `18080`. |
 
-From a clean checkout, run `go mod download`, `make build`, then `DATABASE_URL=<local-db-url> ./bin/telegram-notifications-api`. The process starts even if PostgreSQL is unavailable; `/health/live` returns 200 while `/health/ready` returns 503. With a reachable PostgreSQL instance, both return 200. The [OpenAPI contract](../api/openapi.yaml) defines response bodies.
+From a clean checkout, run `go mod download`, configure the three required variables from your local secret store, then run `make migrate`, `make build` and `./bin/telegram-notifications-api`. For a fresh local environment, generate `OPERATOR_API_KEY` with `openssl rand -hex 32` and `REGISTRY_ENCRYPTION_KEY` with `openssl rand -base64 32`; store their outputs securely. The migration is idempotent. The process starts even if PostgreSQL is unavailable; `/health/live` returns 200 while `/health/ready` returns 503. With a reachable, migrated PostgreSQL instance, both return 200. The [OpenAPI contract](../api/openapi.yaml) defines response bodies.
 
-Run `make precheck` for format, vet and unit checks. With isolated PostgreSQL URLs exported as `DATABASE_URL` and `JOOTN_TEST_DATABASE_URL`, run `make verify` for the same build, integration and smoke checks used in CI. No bot token is needed for this ticket.
+Run `make precheck` for format, vet and unit checks. With `DATABASE_URL` and `JOOTN_TEST_DATABASE_URL` pointing to an isolated test database and both operator keys set, run `make verify` for migration, integration, smoke and coverage checks used in CI. Tests use a local Telegram mock, never a live bot token.
+
+## Operator registry
+
+The operator API requires `Authorization: Bearer <OPERATOR_API_KEY>` on every `/v1/operator/` route. Keep the API on loopback during development and place TLS and operator access controls in front of it in any shared environment. Register a bot with `POST /v1/operator/bots` and JSON `{"token":"<bot token>"}`; the response returns a stable bot ID, Telegram ID, username, status and version, never the token. Register a destination with `POST /v1/operator/destinations` and JSON `{"bot_id":"<registered bot ID>","chat_id":"<numeric chat ID or @channel>"}`; read either resource by its ID with `GET`.
+
+Registration validates the token with Telegram `getMe`. Destination registration checks `getChat` and, for groups and channels, the bot's membership or channel posting right with `getChatMember`. Failed validation leaves no active registration. `POST /v1/operator/bots/{id}/disable` blocks new use. `POST /v1/operator/bots/{id}/rotate` with a replacement token disables the bot and its destinations before validation, then activates the new token only if its version is still current. A failed rotation leaves the bot disabled. Revalidate each destination after rotation using `POST /v1/operator/destinations/{id}/validate`; an invalid or late validation cannot reactivate a changed bot. `POST /v1/operator/destinations/{id}/disable` disables a destination. The stored token is AES-GCM encrypted; the encryption key is never stored in PostgreSQL.
+
+The registry is operator-only in this increment. Producer grants, notification submission and Telegram sending are later tickets. Token rotation does not imply Telegram message delivery or availability.
 
 ## Check health during a dependency outage
 

@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: Telegram notifications API
-  version: 0.1.0
-  description: Foundation health contract. Notification submission is a later increment.
+  version: 0.2.0
+  description: Health and operator registry contract. Producer authorization and notification submission follow in later increments.
 paths:
   /health/live:
     get:
+      security: []
       operationId: getLiveness
       summary: Process liveness independent of PostgreSQL
       responses:
@@ -17,23 +18,250 @@ paths:
                 $ref: '#/components/schemas/LiveStatus'
   /health/ready:
     get:
+      security: []
       operationId: getReadiness
-      summary: Fresh, bounded PostgreSQL readiness check
+      summary: Fresh, bounded PostgreSQL and registry schema readiness check
       responses:
         '200':
-          description: PostgreSQL accepted a ping within READY_TIMEOUT.
+          description: PostgreSQL and the registry schema are available within READY_TIMEOUT.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ReadyStatus'
         '503':
-          description: PostgreSQL did not accept a ping within READY_TIMEOUT.
+          description: PostgreSQL or the registry schema is unavailable within READY_TIMEOUT.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/UnavailableStatus'
+  /v1/operator/bots:
+    post:
+      operationId: registerBot
+      summary: Validate and register a bot credential
+      description: The token is encrypted before storage and never returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BotTokenInput'
+      responses:
+        '201':
+          description: Active bot with stable ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Bot'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/bots/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    get:
+      operationId: getBot
+      summary: Read a bot without its token
+      responses:
+        '200':
+          description: Bot record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Bot'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/bots/{id}/disable:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    post:
+      operationId: disableBot
+      summary: Disable a bot and its destinations for new use
+      responses:
+        '200':
+          description: Disabled bot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Bot'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/bots/{id}/rotate:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    post:
+      operationId: rotateBot
+      summary: Replace a bot token with stale-result protection
+      description: The bot and destinations are disabled before validation. Failed validation leaves them disabled. Destinations require revalidation after success.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BotTokenInput'
+      responses:
+        '200':
+          description: Bot activated with the replacement credential.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Bot'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/destinations:
+    post:
+      operationId: registerDestination
+      summary: Validate and register a chat or channel for a bot
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DestinationInput'
+      responses:
+        '201':
+          description: Active destination with stable ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Destination'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/destinations/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    get:
+      operationId: getDestination
+      summary: Read a destination
+      responses:
+        '200':
+          description: Destination record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Destination'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/destinations/{id}/disable:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    post:
+      operationId: disableDestination
+      summary: Disable a destination for new use
+      responses:
+        '200':
+          description: Disabled destination.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Destination'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/destinations/{id}/validate:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    post:
+      operationId: revalidateDestination
+      summary: Revalidate and reactivate a destination after bot rotation
+      responses:
+        '200':
+          description: Active destination.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Destination'
+        default:
+          $ref: '#/components/responses/OperatorError'
+security:
+  - operatorBearer: []
 components:
+  securitySchemes:
+    operatorBearer:
+      type: http
+      scheme: bearer
+      description: Operator API key. Use only over TLS outside loopback.
+  parameters:
+    IdentityID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+  responses:
+    OperatorError:
+      description: 'Safe error. Possible status codes: 400, 401, 404, 409, 415, 422, 500, 503.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
   schemas:
+    BotTokenInput:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          writeOnly: true
+          description: Telegram bot token; never appears in responses.
+    DestinationInput:
+      type: object
+      additionalProperties: false
+      required: [bot_id, chat_id]
+      properties:
+        bot_id:
+          type: string
+          format: uuid
+        chat_id:
+          type: string
+          description: Numeric chat ID or @username. The service stores Telegram's canonical numeric ID.
+    Bot:
+      type: object
+      additionalProperties: false
+      required: [id, telegram_id, username, status, version]
+      properties:
+        id:
+          type: string
+          format: uuid
+        telegram_id:
+          type: integer
+          format: int64
+        username:
+          type: string
+        status:
+          type: string
+          enum: [active, disabled]
+        version:
+          type: integer
+          format: int64
+    Destination:
+      type: object
+      additionalProperties: false
+      required: [id, bot_id, chat_id, type, status, version]
+      properties:
+        id:
+          type: string
+          format: uuid
+        bot_id:
+          type: string
+          format: uuid
+        chat_id:
+          type: string
+        type:
+          type: string
+          enum: [private, group, supergroup, channel]
+        status:
+          type: string
+          enum: [active, disabled]
+        version:
+          type: integer
+          format: int64
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: string
     LiveStatus:
       type: object
       required: [status]
