@@ -12,9 +12,10 @@ def read_profile(path: pathlib.Path) -> dict[str, tuple[int, int]]:
     for line in lines[1:]:
         location, statements, count = line.rsplit(" ", 2)
         block = (int(statements), int(count))
-        if location in blocks:
-            raise ValueError(f"duplicate coverage block: {location}")
-        blocks[location] = block
+        previous = blocks.get(location)
+        if previous and previous[0] != block[0]:
+            raise ValueError(f"conflicting coverage block: {location}")
+        blocks[location] = (block[0], max(block[1], previous[1] if previous else 0))
     return blocks
 
 

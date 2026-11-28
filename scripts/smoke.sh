@@ -32,4 +32,14 @@ if [[ "$live_response" != '{"status":"live"}' || "$ready_response" != '{"status"
   exit 1
 fi
 
-echo 'health smoke: OK'
+unauthorized_status=$(curl --silent --max-time 2 --output "${smoke_dir}/unauthorized.json" --write-out '%{http_code}' \
+  --header 'Content-Type: application/json' --data '{"token":""}' "http://${HTTP_ADDR}/v1/operator/bots")
+invalid_status=$(curl --silent --max-time 2 --output "${smoke_dir}/invalid.json" --write-out '%{http_code}' \
+  --header 'Content-Type: application/json' --header "Authorization: Bearer ${OPERATOR_API_KEY}" \
+  --data '{"token":""}' "http://${HTTP_ADDR}/v1/operator/bots")
+if [[ "$unauthorized_status" != '401' || "$invalid_status" != '422' ]]; then
+  echo 'operator API smoke contract failed' >&2
+  exit 1
+fi
+
+echo 'health and operator smoke: OK'

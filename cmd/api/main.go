@@ -14,6 +14,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/telegram-notifications/internal/config"
 	"github.com/jooservices/telegram-notifications/internal/health"
+	"github.com/jooservices/telegram-notifications/internal/registry"
+	"github.com/jooservices/telegram-notifications/internal/registry/httpapi"
+	registrydb "github.com/jooservices/telegram-notifications/internal/registry/postgres"
+	"github.com/jooservices/telegram-notifications/internal/registry/telegram"
 )
 
 func main() {
@@ -35,14 +39,18 @@ func run(ctx context.Context) error {
 		return errors.New("invalid PostgreSQL connection settings")
 	}
 	defer pool.Close()
+	box := registry.NewAESBox(settings.RegistryKey)
+	store := registrydb.New(pool)
+	service := registry.New(store, telegram.New("https://api.telegram.org"), box)
 
 	mux := http.NewServeMux()
-	health.Register(mux, pool, settings.ReadyTimeout)
+	health.Register(mux, store, settings.ReadyTimeout)
+	httpapi.Register(mux, service, settings.OperatorAPIKey)
 	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       5 * time.Second,
-		WriteTimeout:      settings.ReadyTimeout + 5*time.Second,
+		WriteTimeout:      20 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
