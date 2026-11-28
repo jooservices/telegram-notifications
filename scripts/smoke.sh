@@ -9,13 +9,19 @@ server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; rm -rf "$smoke_dir"' EXIT
 
 for _ in $(seq 1 40); do
-  if curl --silent --fail --max-time 2 "http://${HTTP_ADDR}/health/live" > "${smoke_dir}/live.json"; then
-    break
+  if ! kill -0 "$server_pid" 2>/dev/null; then
+    echo 'API process exited before becoming live' >&2
+    exit 1
+  fi
+  if grep -q 'HTTP API listening on' "${smoke_dir}/server.log"; then
+    if curl --silent --fail --max-time 2 "http://${HTTP_ADDR}/health/live" > "${smoke_dir}/live.json"; then
+      break
+    fi
   fi
   sleep 0.1
 done
 
-if [[ ! -s "${smoke_dir}/live.json" ]]; then
+if ! kill -0 "$server_pid" 2>/dev/null || [[ ! -s "${smoke_dir}/live.json" ]]; then
   echo 'API did not become live' >&2
   exit 1
 fi

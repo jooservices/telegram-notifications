@@ -20,6 +20,7 @@ test-integration:
 smoke: build
 	@test -n "$$DATABASE_URL" || (echo 'DATABASE_URL is required' >&2; exit 1)
 	bash scripts/smoke.sh
+	python3 scripts/test_smoke.py
 
 coverage:
 	bash scripts/coverage.sh
