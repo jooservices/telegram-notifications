@@ -1,0 +1,54 @@
+openapi: 3.1.0
+info:
+  title: Telegram notifications API
+  version: 0.1.0
+  description: Foundation health contract. Notification submission is a later increment.
+paths:
+  /health/live:
+    get:
+      operationId: getLiveness
+      summary: Process liveness independent of PostgreSQL
+      responses:
+        '200':
+          description: The HTTP process is running.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LiveStatus'
+  /health/ready:
+    get:
+      operationId: getReadiness
+      summary: Fresh, bounded PostgreSQL readiness check
+      responses:
+        '200':
+          description: PostgreSQL accepted a ping within READY_TIMEOUT.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadyStatus'
+        '503':
+          description: PostgreSQL did not accept a ping within READY_TIMEOUT.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnavailableStatus'
+components:
+  schemas:
+    LiveStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          const: live
+    ReadyStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          const: ready
+    UnavailableStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          const: unavailable
