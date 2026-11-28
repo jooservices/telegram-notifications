@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func TestPostgresReadinessChangesWhenPoolIsUnavailable(t *testing.T) {
+func TestPostgresReadinessChangesWhenPoolIsUnavailable_AC2(t *testing.T) {
 	dsn := os.Getenv("JOOTN_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Fatal("JOOTN_TEST_DATABASE_URL is required for integration tests")

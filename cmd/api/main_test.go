@@ -46,7 +46,7 @@ func TestRunRejectsOccupiedAddress(t *testing.T) {
 	}
 }
 
-func TestRunStopsOnCancelledContext(t *testing.T) {
+func TestRunStartsAndStops_AC1(t *testing.T) {
 	setValidConfig(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

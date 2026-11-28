@@ -132,7 +132,8 @@
   "testGlobs": [
     "tests/test_*.py",
     "internal/**/*_test.go",
-    "cmd/**/*_test.go"
+    "cmd/**/*_test.go",
+    "scripts/test_smoke.py"
   ],
   "testNamePatterns": [
     "def (test_[A-Za-z0-9_]+)",
