@@ -40,22 +40,104 @@
       "name": "unit",
       "group": "test",
       "order": 2,
-      "cmd": "python3 -m unittest discover -s tests -p test_*.py",
+      "cmd": "make test",
       "cwd": ".",
       "when": [
         "tests/**/*.py",
-        ".github/pr_guard.py"
+        ".github/pr_guard.py",
+        "cmd/**/*.go",
+        "internal/**/*.go"
       ],
       "parallel": "",
       "expectedSeconds": 10,
       "requiresServices": []
+    },
+    {
+      "name": "format",
+      "group": "static",
+      "order": 1,
+      "cmd": "make fmtcheck",
+      "cwd": ".",
+      "when": [
+        "cmd/**/*.go",
+        "internal/**/*.go"
+      ],
+      "parallel": "static",
+      "expectedSeconds": 5,
+      "requiresServices": []
+    },
+    {
+      "name": "vet",
+      "group": "static",
+      "order": 1,
+      "cmd": "make vet",
+      "cwd": ".",
+      "when": [
+        "cmd/**/*.go",
+        "internal/**/*.go"
+      ],
+      "parallel": "static",
+      "expectedSeconds": 20,
+      "requiresServices": []
+    },
+    {
+      "name": "integration",
+      "group": "test",
+      "order": 3,
+      "cmd": "make test-integration",
+      "cwd": ".",
+      "when": [
+        "cmd/**/*.go",
+        "internal/**/*.go"
+      ],
+      "parallel": "",
+      "expectedSeconds": 30,
+      "requiresServices": [
+        "postgres"
+      ]
+    },
+    {
+      "name": "smoke",
+      "group": "test",
+      "order": 4,
+      "cmd": "make smoke",
+      "cwd": ".",
+      "when": [
+        "cmd/**/*.go",
+        "internal/**/*.go"
+      ],
+      "parallel": "",
+      "expectedSeconds": 30,
+      "requiresServices": [
+        "postgres"
+      ]
+    },
+    {
+      "name": "coverage",
+      "group": "test",
+      "order": 5,
+      "cmd": "make coverage",
+      "cwd": ".",
+      "when": [
+        "cmd/**/*.go",
+        "internal/**/*.go",
+        "scripts/coverage.sh",
+        "scripts/check_coverage.py"
+      ],
+      "parallel": "",
+      "expectedSeconds": 30,
+      "requiresServices": []
     }
   ],
   "testGlobs": [
-    "tests/test_*.py"
+    "tests/test_*.py",
+    "internal/**/*_test.go",
+    "cmd/**/*_test.go",
+    "scripts/test_smoke.py"
   ],
   "testNamePatterns": [
-    "def (test_[A-Za-z0-9_]+)"
+    "def (test_[A-Za-z0-9_]+)",
+    "func (Test[A-Za-z0-9_]+)"
   ],
   "commitMessage": {
     "regex": "^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)\\([^()\\r\\n]+\\): [A-Z].*[^.] \\([A-Z][A-Z0-9]*-[0-9]+\\)$",
@@ -95,6 +177,7 @@
     "tests/**",
     "go.mod",
     "go.sum",
-    "Makefile"
+    "Makefile",
+    "AGENTS.md"
   ]
 }

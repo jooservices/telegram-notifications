@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  unit:
+  guard-unit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -16,3 +16,33 @@ jobs:
         run: python3 -m json.tool .ai/project.json > /dev/null
       - name: Run guard regression checks
         run: python3 -m unittest discover -s tests -p 'test_*.py'
+  go-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18.7
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: telegram_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d telegram_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://test:test@127.0.0.1:5432/telegram_test?sslmode=disable
+      JOOTN_TEST_DATABASE_URL: postgres://test:test@127.0.0.1:5432/telegram_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: true
+      - name: Verify service
+        run: make verify
