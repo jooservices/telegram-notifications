@@ -18,7 +18,9 @@
       "order": 1,
       "cmd": "python3 -m json.tool .ai/project.json",
       "cwd": ".",
-      "when": [".ai/project.json"],
+      "when": [
+        ".ai/project.json"
+      ],
       "parallel": "static",
       "expectedSeconds": 5,
       "requiresServices": []
@@ -33,18 +35,60 @@
       "parallel": "static",
       "expectedSeconds": 30,
       "requiresServices": []
+    },
+    {
+      "name": "unit",
+      "group": "test",
+      "order": 2,
+      "cmd": "python3 -m unittest discover -s tests -p test_*.py",
+      "cwd": ".",
+      "when": [
+        "tests/**/*.py",
+        ".github/pr_guard.py"
+      ],
+      "parallel": "",
+      "expectedSeconds": 10,
+      "requiresServices": []
     }
   ],
-  "testGlobs": [],
-  "testNamePatterns": [],
+  "testGlobs": [
+    "tests/test_*.py"
+  ],
+  "testNamePatterns": [
+    "def (test_[A-Za-z0-9_]+)"
+  ],
   "commitMessage": {
     "regex": "^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)\\([^()\\r\\n]+\\): [A-Z].*[^.] \\([A-Z][A-Z0-9]*-[0-9]+\\)$",
-    "rules": {"requireTicketKeyMatch": true}
+    "rules": {
+      "requireTicketKeyMatch": true
+    }
   },
-  "protectedBranches": ["develop", "main"],
+  "protectedBranches": [
+    "develop",
+    "main"
+  ],
   "ticketKeyRegex": "JOOTN-[0-9]+",
-  "forbiddenPatterns": ["//\\s*nolint", "eslint-disable", "@ts-ignore"],
-  "mechanicalPaths": ["**/*.md", "docs/**"],
-  "skills": ["engineering-principles", "go-language"],
-  "touchPoints": ["docs/**", "internal/**", "cmd/**", "api/**", "db/**", "scripts/**", ".github/**", ".ai/**"]
+  "forbiddenPatterns": [
+    "//\\s*nolint",
+    "eslint-disable",
+    "@ts-ignore"
+  ],
+  "mechanicalPaths": [
+    "**/*.md",
+    "docs/**"
+  ],
+  "skills": [
+    "engineering-principles",
+    "go-language"
+  ],
+  "touchPoints": [
+    "docs/**",
+    "internal/**",
+    "cmd/**",
+    "api/**",
+    "db/**",
+    "scripts/**",
+    ".github/**",
+    ".ai/**"
+  ]
 }

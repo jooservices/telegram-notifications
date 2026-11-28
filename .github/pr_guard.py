@@ -52,7 +52,7 @@ def sections(body: str) -> dict[str, str]:
 
 def structure_problems(template: str, body: str) -> list[str]:
     wanted = headings(template)
-    present = [line.rstrip() for line in body.replace("\r\n", "\n").splitlines() if line.startswith("## ")]
+    present = [line.rstrip() for line in COMMENT.sub("", body.replace("\r\n", "\n")).splitlines() if line.startswith("## ")]
     if present != wanted:
         return [f"the description must have exactly these sections in this order: {', '.join(item[3:] for item in wanted)}"]
     problems = []
@@ -143,7 +143,8 @@ def sync(project: Path, check_only: bool) -> list[str]:
     if not check_only:
         for source, target in targets.items():
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
+            if source.resolve() != target.resolve():
+                shutil.copyfile(source, target)
     return differing
 
 
