@@ -1,0 +1,100 @@
+{
+  "identity": {
+    "name": "Viet Vu",
+    "email": "jooservices@gmail.com",
+    "forbiddenTraces": [
+      "(?i)co-authored-by:.*(claude|anthropic|codex|openai|chatgpt|gpt|copilot|gemini|grok|opencode|deepseek|cursor)",
+      "(?i)generated (with|by)\\b",
+      "🤖",
+      "(?i)\\bclaude code\\b"
+    ],
+    "sshKey": "~/.ssh/github_ed25519",
+    "githubUser": "soulevilx"
+  },
+  "stages": [
+    {
+      "name": "profile",
+      "group": "static",
+      "order": 1,
+      "cmd": "python3 -m json.tool .ai/project.json",
+      "cwd": ".",
+      "when": [
+        ".ai/project.json"
+      ],
+      "parallel": "static",
+      "expectedSeconds": 5,
+      "requiresServices": []
+    },
+    {
+      "name": "secrets",
+      "group": "static",
+      "order": 1,
+      "cmd": "gitleaks git --no-banner --redact .",
+      "cwd": ".",
+      "when": [],
+      "parallel": "static",
+      "expectedSeconds": 30,
+      "requiresServices": []
+    },
+    {
+      "name": "unit",
+      "group": "test",
+      "order": 2,
+      "cmd": "python3 -m unittest discover -s tests -p test_*.py",
+      "cwd": ".",
+      "when": [
+        "tests/**/*.py",
+        ".github/pr_guard.py"
+      ],
+      "parallel": "",
+      "expectedSeconds": 10,
+      "requiresServices": []
+    }
+  ],
+  "testGlobs": [
+    "tests/test_*.py"
+  ],
+  "testNamePatterns": [
+    "def (test_[A-Za-z0-9_]+)"
+  ],
+  "commitMessage": {
+    "regex": "^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)\\([^()\\r\\n]+\\): [A-Z].*[^.] \\([A-Z][A-Z0-9]*-[0-9]+\\)$",
+    "rules": {
+      "requireTicketKeyMatch": true
+    }
+  },
+  "protectedBranches": [
+    "develop",
+    "main"
+  ],
+  "ticketKeyRegex": "JOOTN-[0-9]+",
+  "forbiddenPatterns": [
+    "//\\s*nolint",
+    "eslint-disable",
+    "@ts-ignore"
+  ],
+  "mechanicalPaths": [
+    "**/*.md",
+    "docs/**"
+  ],
+  "skills": [
+    "engineering-principles",
+    "go-language"
+  ],
+  "touchPoints": [
+    "docs/**",
+    "internal/**",
+    "cmd/**",
+    "api/**",
+    "db/**",
+    "scripts/**",
+    ".github/**",
+    ".ai/**",
+    "README.md",
+    ".gitignore",
+    "tests/**",
+    "go.mod",
+    "go.sum",
+    "Makefile"
+  ]
+}

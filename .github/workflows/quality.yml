@@ -1,0 +1,18 @@
+name: Quality
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Validate profile
+        run: python3 -m json.tool .ai/project.json > /dev/null
+      - name: Run guard regression checks
+        run: python3 -m unittest discover -s tests -p 'test_*.py'

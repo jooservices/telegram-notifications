@@ -1,0 +1,14 @@
+# MVP scope and delivery decisions
+
+Status: accepted for initial delivery. The project owner selected the text-only, shared-bot and no-duplicate goals, and delegated the remaining MVP choices to project delivery. The [Confluence decision log](https://jooservices.atlassian.net/wiki/pages/viewpage.action?pageId=22578305) is the canonical record. [JOOTN-2](https://jooservices.atlassian.net/browse/JOOTN-2) tracks this decision set.
+
+| ID | Decision | Delivery impact |
+| --- | --- | --- |
+| D-01 | “Pull” means workers claim due work from this service's durable internal queue. The service neither polls producer projects nor receives Telegram updates in the MVP. | [JOOTN-8](https://jooservices.atlassian.net/browse/JOOTN-8), [JOOTN-10](https://jooservices.atlassian.net/browse/JOOTN-10) |
+| D-02 | The first release sends outbound Telegram text only. Inbound commands, media, buttons, templates and digest are outside this release. | [JOOTN-6](https://jooservices.atlassian.net/browse/JOOTN-6), [JOOTN-8](https://jooservices.atlassian.net/browse/JOOTN-8) |
+| D-03 | Producers may share a bot only through explicit operator grants to destinations; producers never receive bot tokens. | [JOOTN-6](https://jooservices.atlassian.net/browse/JOOTN-6), [JOOTN-7](https://jooservices.atlassian.net/browse/JOOTN-7) |
+| D-04 | Retry after an uncertain send must avoid duplicate Telegram messages. First prove MTProto bot sending with a stable `random_id` under timeout, restart and concurrent retry. Until proven, preserve `uncertain` without automatic retry or exactly-once claims. | [JOOTN-18](https://jooservices.atlassian.net/browse/JOOTN-18) blocks [JOOTN-12](https://jooservices.atlassian.net/browse/JOOTN-12) and [JOOTN-16](https://jooservices.atlassian.net/browse/JOOTN-16) |
+| D-05 | Keep notification text for 30 days after terminal delivery state and operational metadata/audit for 90 days. Cleanup must be configurable, observable and tested; audit must exclude tokens and credentials. | [JOOTN-14](https://jooservices.atlassian.net/browse/JOOTN-14), [JOOTN-15](https://jooservices.atlassian.net/browse/JOOTN-15) |
+| D-06 | Use Speedtest as the first producer pilot, with a dedicated test bot and destination. Verify a real accepted receipt, exactly one Telegram text, terminal delivery status, audit history and one recoverable failure or rate-limit path. The timeout deduplication criterion remains gated by D-04. | [JOOTN-16](https://jooservices.atlassian.net/browse/JOOTN-16), [JOOTN-18](https://jooservices.atlassian.net/browse/JOOTN-18) |
+
+The selected pilot follows Speedtest's existing durable notification delivery and Telegram channel in [`internal/center/notify/store.go`](https://github.com/jooservices/speedtest/blob/develop/internal/center/notify/store.go). A release cannot claim the D-04 delivery guarantee until JOOTN-18 demonstrates it with the bot and failure modes above.
