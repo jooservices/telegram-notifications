@@ -109,8 +109,37 @@ func TestTelegramChecksChatTypeAndMembership(t *testing.T) {
 			}
 		})
 	}
-	if !canSend("private", "restricted", false, true) || !canSend("group", "member", false, false) || !canSend("channel", "creator", false, false) || validChatType("unknown") {
+	if !canSend("private", "restricted", false, true, false, false) || !canSend("group", "member", false, false, false, true) || !canSend("channel", "creator", false, false, false, false) || validChatType("unknown") {
 		t.Fatal("Telegram permission rules are inconsistent")
+	}
+}
+
+func TestTelegramChecksGroupDefaultAndRestrictedPermissions(t *testing.T) {
+	for _, tc := range []struct {
+		name, member                                         string
+		defaultAllowed, memberAllowed, isMember, wantAllowed bool
+	}{
+		{"member allowed by default", "member", true, false, false, true},
+		{"member blocked by default", "member", false, false, false, false},
+		{"restricted present and allowed", "restricted", false, true, true, true},
+		{"restricted absent", "restricted", true, true, false, false},
+		{"restricted cannot send", "restricted", true, false, true, false},
+		{"administrator overrides default", "administrator", false, false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/getChat") {
+					_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"id":-100123,"type":"supergroup","permissions":{"can_send_messages":%t}}}`, tc.defaultAllowed)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"status":%q,"can_send_messages":%t,"is_member":%t}}`, tc.member, tc.memberAllowed, tc.isMember)
+			}))
+			defer server.Close()
+			_, err := New(server.URL).ValidateDestination(context.Background(), "secret-token", "-100123", 123)
+			if tc.wantAllowed != (err == nil) {
+				t.Fatalf("group permission accepted=%t, want=%t: %v", err == nil, tc.wantAllowed, err)
+			}
+		})
 	}
 }
 

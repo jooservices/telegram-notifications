@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -180,6 +181,8 @@ func TestInvalidTokenIsSafeAndNeverActivated_AC2(t *testing.T) {
 func TestLateRotationCannotReactivateDisabledBot_AC3(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	telegramID := time.Now().UnixNano()
 	fixture := newRegistryFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "late-token") {
@@ -188,6 +191,7 @@ func TestLateRotationCannotReactivateDisabledBot_AC3(t *testing.T) {
 		}
 		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"id":%d,"is_bot":true,"username":"notifier"}}`, telegramID)
 	}))
+	t.Cleanup(unblock)
 	bot := fixture.createBot(t, "first-token")
 	result := make(chan int, 1)
 	go func() {
@@ -202,7 +206,7 @@ func TestLateRotationCannotReactivateDisabledBot_AC3(t *testing.T) {
 	if status, body := fixture.request(t, http.MethodPost, "/v1/operator/bots/"+bot.ID+"/disable", "", true); status != http.StatusOK || !strings.Contains(body, `"status":"disabled"`) {
 		t.Fatalf("disable bot: status=%d body=%q", status, body)
 	}
-	close(release)
+	unblock()
 	if status := <-result; status != http.StatusConflict {
 		t.Fatalf("late rotation status = %d", status)
 	}
@@ -214,6 +218,8 @@ func TestLateRotationCannotReactivateDisabledBot_AC3(t *testing.T) {
 func TestLateDestinationValidationCannotUndoDisable_AC3(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	var block atomic.Bool
 	telegramID := time.Now().UnixNano()
 	fixture := newRegistryFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,6 +236,7 @@ func TestLateDestinationValidationCannotUndoDisable_AC3(t *testing.T) {
 			_, _ = io.WriteString(w, `{"ok":true,"result":{"status":"administrator","can_post_messages":true}}`)
 		}
 	}))
+	t.Cleanup(unblock)
 	bot := fixture.createBot(t, "first-token")
 	status, body := fixture.request(t, http.MethodPost, "/v1/operator/destinations", fmt.Sprintf(`{"bot_id":%q,"chat_id":"-100123"}`, bot.ID), true)
 	if status != http.StatusCreated {
@@ -253,7 +260,7 @@ func TestLateDestinationValidationCannotUndoDisable_AC3(t *testing.T) {
 	if status, body = fixture.request(t, http.MethodPost, "/v1/operator/destinations/"+destination.ID+"/disable", "", true); status != http.StatusOK || !strings.Contains(body, `"status":"disabled"`) {
 		t.Fatalf("disable destination: %d %s", status, body)
 	}
-	close(release)
+	unblock()
 	if status := <-result; status != http.StatusConflict {
 		t.Fatalf("late destination validation status = %d", status)
 	}

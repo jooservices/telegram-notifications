@@ -77,3 +77,9 @@ func TestOperatorAcceptsJSONCharsetWithoutLooseParsing(t *testing.T) {
 		t.Fatal("valid JSON with charset was rejected")
 	}
 }
+
+func TestOperatorAcceptsMixedCaseUUID(t *testing.T) {
+	if !idPattern.MatchString("AAAAAAAA-aaaa-4AAA-8aaa-AAAAAAAAAAAA") || idPattern.MatchString("not-a-uuid") {
+		t.Fatal("operator UUID validation rejected a valid mixed-case UUID or accepted an invalid one")
+	}
+}

@@ -83,8 +83,11 @@ func (c *Client) ValidateBot(ctx context.Context, token string) (registry.BotIde
 
 func (c *Client) ValidateDestination(ctx context.Context, token, chatID string, botID int64) (registry.ChatIdentity, error) {
 	var chat struct {
-		ID   int64  `json:"id"`
-		Type string `json:"type"`
+		ID          int64  `json:"id"`
+		Type        string `json:"type"`
+		Permissions struct {
+			CanSendMessages bool `json:"can_send_messages"`
+		} `json:"permissions"`
 	}
 	if err := c.call(ctx, token, "getChat", map[string]string{"chat_id": chatID}, &chat); err != nil {
 		return registry.ChatIdentity{}, err
@@ -97,12 +100,13 @@ func (c *Client) ValidateDestination(ctx context.Context, token, chatID string, 
 			Status          string `json:"status"`
 			CanPostMessages bool   `json:"can_post_messages"`
 			CanSendMessages bool   `json:"can_send_messages"`
+			IsMember        bool   `json:"is_member"`
 		}
 		payload := map[string]any{"chat_id": chat.ID, "user_id": botID}
 		if err := c.call(ctx, token, "getChatMember", payload, &member); err != nil {
 			return registry.ChatIdentity{}, err
 		}
-		if !canSend(chat.Type, member.Status, member.CanPostMessages, member.CanSendMessages) {
+		if !canSend(chat.Type, member.Status, member.CanPostMessages, member.CanSendMessages, member.IsMember, chat.Permissions.CanSendMessages) {
 			return registry.ChatIdentity{}, registry.ErrInvalidDestination
 		}
 	}
@@ -118,15 +122,20 @@ func validChatType(chatType string) bool {
 	}
 }
 
-func canSend(chatType, status string, canPost, canSendText bool) bool {
+func canSend(chatType, status string, canPost, canSendText, isMember, defaultCanSend bool) bool {
+	if chatType == "private" {
+		return true
+	}
 	if chatType == "channel" {
 		return status == "creator" || (status == "administrator" && canPost)
 	}
 	switch status {
-	case "creator", "administrator", "member":
+	case "creator", "administrator":
 		return true
+	case "member":
+		return defaultCanSend
 	case "restricted":
-		return canSendText
+		return isMember && canSendText
 	default:
 		return false
 	}

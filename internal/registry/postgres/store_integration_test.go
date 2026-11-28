@@ -147,3 +147,52 @@ func TestRegistryStoreRejectsStaleChangesAndDuplicates(t *testing.T) {
 		t.Fatal("closed database accepted disable")
 	}
 }
+
+func TestDestinationCreationWaitsForBotDisable(t *testing.T) {
+	store, pool := isolatedStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bot, err := store.CreateBot(ctx, registry.BotIdentity{TelegramID: time.Now().UnixNano(), Username: "bot"}, []byte("encrypted-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE telegram_bots SET status = 'disabled', version = version + 1 WHERE id = $1`, bot.ID); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		close(started)
+		_, err := store.CreateDestination(ctx, bot.ID, bot.Version, registry.ChatIdentity{ChatID: "-100123", Type: "channel"})
+		result <- err
+	}()
+	<-started
+	select {
+	case err := <-result:
+		t.Fatalf("destination creation bypassed in-progress disable: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, registry.ErrChanged) {
+			t.Fatalf("destination survived bot disable: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("destination creation did not resume after disable")
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM telegram_destinations WHERE bot_id = $1 AND status = 'active'`, bot.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("disabled bot has active destination: count=%d error=%v", count, err)
+	}
+}

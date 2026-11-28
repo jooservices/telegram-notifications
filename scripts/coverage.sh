@@ -17,6 +17,6 @@ if env -u DATABASE_URL GOCOVERDIR="$coverage_dir/process" "$coverage_dir/migrate
   echo 'migration unexpectedly accepted missing DATABASE_URL' >&2
   exit 1
 fi
-GOCOVERDIR="$coverage_dir/process" "$coverage_dir/migrate" > "$coverage_dir/migration.log" 2>&1
+DATABASE_URL="$JOOTN_TEST_DATABASE_URL" GOCOVERDIR="$coverage_dir/process" "$coverage_dir/migrate" > "$coverage_dir/migration.log" 2>&1
 go tool covdata textfmt -i="$coverage_dir/process" -o="$coverage_dir/process.out"
 python3 scripts/check_coverage.py "$coverage_dir/unit.out" "$coverage_dir/process.out"

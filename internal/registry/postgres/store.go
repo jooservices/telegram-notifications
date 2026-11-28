@@ -124,7 +124,7 @@ func (s *Store) DisableBot(ctx context.Context, id string) (registry.Bot, error)
 func (s *Store) CreateDestination(ctx context.Context, botID string, version int64, chat registry.ChatIdentity) (registry.Destination, error) {
 	var destination registry.Destination
 	err := s.pool.QueryRow(ctx, `INSERT INTO telegram_destinations (bot_id, chat_id, chat_type, status)
-		SELECT id, $3, $4, 'active' FROM telegram_bots WHERE id = $1 AND version = $2 AND status = 'active'
+		SELECT id, $3, $4, 'active' FROM telegram_bots WHERE id = $1 AND version = $2 AND status = 'active' FOR SHARE
 		RETURNING id::text, bot_id::text, chat_id, chat_type, status, version`, botID, version, chat.ChatID, chat.Type).
 		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version)
 	if errors.Is(err, pgx.ErrNoRows) {
