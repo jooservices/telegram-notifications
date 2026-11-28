@@ -89,6 +89,12 @@
     "db/**",
     "scripts/**",
     ".github/**",
-    ".ai/**"
+    ".ai/**",
+    "README.md",
+    ".gitignore",
+    "tests/**",
+    "go.mod",
+    "go.sum",
+    "Makefile"
   ]
 }
