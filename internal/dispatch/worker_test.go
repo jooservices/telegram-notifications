@@ -52,6 +52,12 @@ func TestWorkerBoundsAndResults(t *testing.T) {
 	if err != nil || count != 1 || store.completed[2] != "uncertain" {
 		t.Fatalf("unknown send outcome was retried or marked delivered: %d %v %+v", count, err, store.completed)
 	}
+	gateway.err = ErrDefiniteFailure
+	store.claims = []Claim{{ID: "four"}}
+	count, err = worker.RunOnce(context.Background())
+	if err != nil || count != 1 || store.completed[3] != "failed" {
+		t.Fatalf("definite rejection was mislabeled: %d %v %+v", count, err, store.completed)
+	}
 }
 
 func TestWorkerPropagatesStoreErrorsWithoutSending(t *testing.T) {

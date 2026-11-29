@@ -29,7 +29,7 @@ func New(baseURL string, box *registry.AESBox) *Client {
 func (c *Client) Send(ctx context.Context, claim dispatch.Claim) error {
 	token, err := c.box.Open(claim.BotSecret)
 	if err != nil {
-		return errors.New("stored Telegram credential unavailable")
+		return dispatch.ErrDefiniteFailure
 	}
 	form := url.Values{"chat_id": {claim.ChatID}, "text": {claim.Text}}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/bot"+url.PathEscape(token)+"/sendMessage", strings.NewReader(form.Encode()))
@@ -42,6 +42,9 @@ func (c *Client) Send(ctx context.Context, claim dispatch.Claim) error {
 		return errors.New("telegram send outcome unknown")
 	}
 	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode >= 400 && response.StatusCode < 500 {
+		return dispatch.ErrDefiniteFailure
+	}
 	var result struct {
 		OK     bool `json:"ok"`
 		Result struct {
@@ -51,7 +54,10 @@ func (c *Client) Send(ctx context.Context, claim dispatch.Claim) error {
 	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&result); err != nil {
 		return errors.New("telegram send outcome unknown")
 	}
-	if response.StatusCode != http.StatusOK || !result.OK || result.Result.MessageID <= 0 {
+	if response.StatusCode == http.StatusOK && !result.OK {
+		return dispatch.ErrDefiniteFailure
+	}
+	if response.StatusCode != http.StatusOK || result.Result.MessageID <= 0 {
 		return errors.New("telegram send outcome unknown")
 	}
 	return nil

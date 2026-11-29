@@ -7,6 +7,7 @@ import (
 )
 
 var ErrStaleClaim = errors.New("notification claim is no longer active")
+var ErrDefiniteFailure = errors.New("notification delivery definitely failed")
 
 // Claim is one owned attempt. Token is a fencing value, never a Telegram credential.
 type Claim struct {
@@ -56,6 +57,9 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 		status := "delivered"
 		if err := w.gateway.Send(ctx, claim); err != nil {
 			status = "uncertain"
+			if errors.Is(err, ErrDefiniteFailure) {
+				status = "failed"
+			}
 		}
 		if err := w.store.Complete(ctx, claim, status); err != nil {
 			return index, err

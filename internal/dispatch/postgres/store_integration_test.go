@@ -286,6 +286,18 @@ func TestDefiniteFailureIsTerminalAndAudited(t *testing.T) {
 	}
 }
 
+func TestWorkerClassifiesUnreadableCredentialAsFailed(t *testing.T) {
+	store, pool, id := fixture(t) // Fixture token is deliberately not valid AES-GCM ciphertext.
+	worker := dispatch.New(store, telegram.New("http://127.0.0.1:1", registry.NewAESBox([32]byte{1})), 30*time.Second, 1)
+	if count, err := worker.RunOnce(context.Background()); err != nil || count != 1 {
+		t.Fatalf("credential failure: count=%d error=%v", count, err)
+	}
+	var status string
+	if err := pool.QueryRow(context.Background(), `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "failed" {
+		t.Fatalf("credential failure mislabeled: %s %v", status, err)
+	}
+}
+
 func TestClaimAndCompletionRejectInvalidBoundsAndClosedPool(t *testing.T) {
 	store, pool, _ := fixture(t)
 	ctx := context.Background()

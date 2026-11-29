@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -49,8 +50,12 @@ func TestSendUsesRegisteredCredentialAndRequiresMessageReceipt(t *testing.T) {
 			w.WriteHeader(response.code)
 			_, _ = w.Write([]byte(response.body))
 		}))
-		if err := New(failure.URL, box).Send(context.Background(), claim); err == nil {
+		err := New(failure.URL, box).Send(context.Background(), claim)
+		if err == nil {
 			t.Fatal("unproven Telegram success accepted")
+		}
+		if definite := response.code == http.StatusTooManyRequests || response.body == `{"ok":false}`; errors.Is(err, dispatch.ErrDefiniteFailure) != definite {
+			t.Fatalf("wrong rejection classification: status=%d body=%s error=%v", response.code, response.body, err)
 		}
 		failure.Close()
 	}
@@ -60,7 +65,7 @@ func TestSendPreservesUnknownOutcomesAndSealedToken(t *testing.T) {
 	box := registry.NewAESBox([32]byte{1})
 	claim := testClaim(t, box)
 	claim.BotSecret = []byte("invalid ciphertext")
-	if err := New("https://api.telegram.org", box).Send(context.Background(), claim); err == nil || strings.Contains(err.Error(), "token") {
+	if err := New("https://api.telegram.org", box).Send(context.Background(), claim); !errors.Is(err, dispatch.ErrDefiniteFailure) || strings.Contains(err.Error(), "token") {
 		t.Fatalf("credential failure leaked secret: %v", err)
 	}
 	claim = testClaim(t, box)
