@@ -191,7 +191,7 @@ func (s *Store) Submit(ctx context.Context, request producer.Submission) (produc
 		return producer.Receipt{}, err
 	}
 	var pending int
-	if err = tx.QueryRow(ctx, `SELECT count(*) FROM notification_outbox WHERE status='accepted'`).Scan(&pending); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM notification_outbox WHERE status IN ('accepted','processing')`).Scan(&pending); err != nil {
 		return producer.Receipt{}, err
 	}
 	if pending >= request.Capacity {

@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Telegram notifications API
-  version: 0.4.0
-  description: Health, registry, grants, durable idempotent text submission and receipt lookup. Telegram delivery follows in later increments.
+  version: 0.5.0
+  description: Health, registry, grants, durable idempotent text submission and delivery-state receipt lookup.
 paths:
   /health/live:
     get:
@@ -313,11 +313,11 @@ paths:
               $ref: '#/components/schemas/NotificationInput'
       responses:
         '202':
-          description: Persisted outbox receipt; accepted does not mean delivered.
+          description: Persisted outbox receipt. A replay may return its current delivery status.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/AcceptedReceipt'
+                $ref: '#/components/schemas/NotificationReceipt'
         default:
           $ref: '#/components/responses/OperatorError'
   /v1/producer/notifications/{id}:
@@ -325,16 +325,16 @@ paths:
       - $ref: '#/components/parameters/IdentityID'
     get:
       operationId: getNotificationReceipt
-      summary: Read an accepted notification receipt scoped to its producer
+      summary: Read a durable notification receipt scoped to its producer
       security:
         - producerBearer: []
       responses:
         '200':
-          description: Durable receipt. Status is accepted until a later delivery increment changes it.
+          description: Durable receipt with current processing or delivery state.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/AcceptedReceipt'
+                $ref: '#/components/schemas/NotificationReceipt'
         default:
           $ref: '#/components/responses/OperatorError'
 security:
@@ -465,7 +465,7 @@ components:
           type: string
           minLength: 1
           maxLength: 4096
-    AcceptedReceipt:
+    NotificationReceipt:
       type: object
       additionalProperties: false
       required: [id, status, accepted_at]
@@ -474,7 +474,9 @@ components:
           type: string
           format: uuid
         status:
-          const: accepted
+          type: string
+          enum: [accepted, processing, delivered, failed, uncertain]
+          description: Uncertain means a send may have reached Telegram; automatic retry is disabled pending deduplication proof.
         accepted_at:
           type: string
           format: date-time

@@ -72,7 +72,7 @@ func TestRegistryMigrationUpDownAndReadiness(t *testing.T) {
 	}
 }
 
-func TestSubmissionMigrationPreservesExistingOutbox(t *testing.T) {
+func TestOutboxMigrationPreservesExistingReceipt(t *testing.T) {
 	store, pool := isolatedStore(t)
 	ctx := context.Background()
 	if err := store.Migrate(ctx); err != nil {
@@ -95,7 +95,11 @@ func TestSubmissionMigrationPreservesExistingOutbox(t *testing.T) {
 		VALUES ($1, $2, 'existing') RETURNING id::text`, producerID, destinationID).Scan(&receiptID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `ALTER TABLE notification_outbox DROP COLUMN idempotency_key, DROP COLUMN payload_hash`); err != nil {
+	if _, err := pool.Exec(ctx, `ALTER TABLE notification_outbox DROP COLUMN idempotency_key,
+		DROP COLUMN payload_hash, DROP COLUMN lease_token, DROP COLUMN lease_until,
+		DROP COLUMN dispatch_started_at, DROP COLUMN attempt_count, DROP COLUMN completed_at,
+		DROP CONSTRAINT notification_outbox_status_check,
+		ADD CONSTRAINT notification_outbox_status_check CHECK(status IN ('accepted'))`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Migrate(ctx); err != nil {
@@ -103,12 +107,17 @@ func TestSubmissionMigrationPreservesExistingOutbox(t *testing.T) {
 	}
 	var text string
 	var idempotencyKey, payloadHash *string
-	if err := pool.QueryRow(ctx, `SELECT text, idempotency_key, encode(payload_hash, 'hex') FROM notification_outbox WHERE id = $1`, receiptID).
-		Scan(&text, &idempotencyKey, &payloadHash); err != nil {
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT text, idempotency_key, encode(payload_hash, 'hex'), attempt_count
+		FROM notification_outbox WHERE id = $1`, receiptID).
+		Scan(&text, &idempotencyKey, &payloadHash, &attempts); err != nil {
 		t.Fatal(err)
 	}
-	if text != "existing" || idempotencyKey != nil || payloadHash != nil {
-		t.Fatalf("legacy receipt changed: text=%q key=%v hash=%v", text, idempotencyKey, payloadHash)
+	if text != "existing" || idempotencyKey != nil || payloadHash != nil || attempts != 0 {
+		t.Fatalf("legacy receipt changed: text=%q key=%v hash=%v attempts=%d", text, idempotencyKey, payloadHash, attempts)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET status='processing' WHERE id=$1`, receiptID); err != nil {
+		t.Fatal("upgraded status constraint:", err)
 	}
 }
 

@@ -1,0 +1,459 @@
+//go:build integration
+
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/telegram-notifications/internal/dispatch"
+	"github.com/jooservices/telegram-notifications/internal/dispatch/telegram"
+	"github.com/jooservices/telegram-notifications/internal/registry"
+	registrydb "github.com/jooservices/telegram-notifications/internal/registry/postgres"
+)
+
+func fixture(t *testing.T) (*Store, *pgxpool.Pool, string) {
+	t.Helper()
+	dsn := os.Getenv("JOOTN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Fatal("JOOTN_TEST_DATABASE_URL is required")
+	}
+	admin, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	schema := fmt.Sprintf("jootn_dispatch_%d", time.Now().UnixNano())
+	quoted := pgx.Identifier{schema}.Sanitize()
+	if _, err := admin.Exec(context.Background(), "CREATE SCHEMA "+quoted); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), "DROP SCHEMA "+quoted+" CASCADE") })
+	settings, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(context.Background(), settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := registrydb.New(pool).Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var botID, destinationID, producerID, receiptID string
+	ctx := context.Background()
+	if err := pool.QueryRow(ctx, `INSERT INTO telegram_bots(telegram_id,username,token_ciphertext,status)
+		VALUES(12345,'test_bot','\x01','active') RETURNING id::text`).Scan(&botID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO telegram_destinations(bot_id,chat_id,chat_type,status)
+		VALUES($1,'-100123','channel','active') RETURNING id::text`, botID).Scan(&destinationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO notification_producers(name,key_hash,status)
+		VALUES('test_producer','\x01','active') RETURNING id::text`).Scan(&producerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO notification_outbox(producer_id,destination_id,text)
+		VALUES($1,$2,'hello') RETURNING id::text`, producerID, destinationID).Scan(&receiptID); err != nil {
+		t.Fatal(err)
+	}
+	return New(pool), pool, receiptID
+}
+
+func TestClaimRecoversUnsentWorkAfterRestart_AC1(t *testing.T) {
+	store, pool, id := fixture(t)
+	ctx := context.Background()
+	first, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(first) != 1 || first[0].ID != id || first[0].Attempt != 1 || first[0].ChatID != "-100123" || len(first[0].BotSecret) == 0 {
+		t.Fatalf("first claim: %+v %v", first, err)
+	}
+	if claims, err := store.Claim(ctx, 1, 30*time.Second); err != nil || len(claims) != 0 {
+		t.Fatalf("live claim was stolen: %+v %v", claims, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET lease_until=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	restarted := New(pool)
+	second, err := restarted.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(second) != 1 || second[0].ID != id || second[0].Token == first[0].Token || second[0].Attempt != 2 {
+		t.Fatalf("expired unsent claim not recovered: %+v %v", second, err)
+	}
+	if err := restarted.MarkDispatchStarted(ctx, second[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Complete(ctx, second[0], "delivered"); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "delivered" {
+		t.Fatalf("receipt not durable: %s %v", status, err)
+	}
+}
+
+func TestTwoWorkersCannotOwnSameClaim_AC2(t *testing.T) {
+	store, pool, id := fixture(t)
+	var group sync.WaitGroup
+	results := make(chan []dispatch.Claim, 2)
+	errorsOut := make(chan error, 2)
+	for range 2 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			claims, err := store.Claim(context.Background(), 1, 30*time.Second)
+			results <- claims
+			errorsOut <- err
+		}()
+	}
+	group.Wait()
+	close(results)
+	close(errorsOut)
+	for err := range errorsOut {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := 0
+	for claims := range results {
+		count += len(claims)
+	}
+	if count != 1 {
+		t.Fatalf("workers obtained %d claims", count)
+	}
+	var attempts int
+	if err := pool.QueryRow(context.Background(), `SELECT attempt_count FROM notification_outbox WHERE id=$1`, id).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("attempts=%d error=%v", attempts, err)
+	}
+}
+
+func TestStaleClaimCannotOverwriteNewerState_AC3(t *testing.T) {
+	store, pool, id := fixture(t)
+	ctx := context.Background()
+	first, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first claim: %+v %v", first, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET lease_until=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(second) != 1 {
+		t.Fatalf("second claim: %+v %v", second, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, first[0]); !errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("stale start accepted: %v", err)
+	}
+	if err := store.Complete(ctx, first[0], "delivered"); !errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("stale completion accepted: %v", err)
+	}
+	if err := store.MarkDispatchStarted(ctx, second[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Complete(ctx, second[0], "delivered"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Complete(ctx, second[0], "failed"); !errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("terminal result overwritten: %v", err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "delivered" {
+		t.Fatalf("newer result lost: %s %v", status, err)
+	}
+}
+
+func TestExpiredDispatchedClaimBecomesUncertain(t *testing.T) {
+	store, pool, id := fixture(t)
+	ctx := context.Background()
+	first, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first claim: %+v %v", first, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, first[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET lease_until=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := store.Claim(ctx, 1, time.Second)
+	if err != nil || len(claims) != 0 {
+		t.Fatalf("uncertain send reclaimed: %+v %v", claims, err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "uncertain" {
+		t.Fatalf("uncertain state missing: %s %v", status, err)
+	}
+	if err := store.Complete(ctx, first[0], "delivered"); !errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("late result overwrote uncertain state: %v", err)
+	}
+}
+
+func TestOneShotWorkerThroughRealOutboxAndMockTelegram(t *testing.T) {
+	store, pool, id := fixture(t)
+	box := registry.NewAESBox([32]byte{1})
+	sealed, err := box.Seal("123:token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(context.Background(), `UPDATE telegram_bots SET token_ciphertext=$1`, sealed); err != nil {
+		t.Fatal(err)
+	}
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if err := r.ParseForm(); err != nil || r.Form.Get("chat_id") != "-100123" || r.Form.Get("text") != "hello" {
+			t.Errorf("bad send payload: %v %v", r.Form, err)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":42}}`))
+	}))
+	defer server.Close()
+	worker := dispatch.New(store, telegram.New(server.URL, box), 30*time.Second, 1)
+	if count, err := worker.RunOnce(context.Background()); err != nil || count != 1 || requests != 1 {
+		t.Fatalf("one-shot delivery: count=%d requests=%d error=%v", count, requests, err)
+	}
+	if count, err := worker.RunOnce(context.Background()); err != nil || count != 0 || requests != 1 {
+		t.Fatalf("terminal work sent twice: count=%d requests=%d error=%v", count, requests, err)
+	}
+	var status string
+	if err := pool.QueryRow(context.Background(), `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "delivered" {
+		t.Fatalf("delivery receipt: %s %v", status, err)
+	}
+}
+
+func TestLostTelegramResponseDoesNotAutomaticallySendTwice(t *testing.T) {
+	store, pool, id := fixture(t)
+	box := registry.NewAESBox([32]byte{1})
+	sealed, err := box.Seal("123:token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(context.Background(), `UPDATE telegram_bots SET token_ciphertext=$1`, sealed); err != nil {
+		t.Fatal(err)
+	}
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		_, _ = w.Write([]byte("{")) // Telegram may have sent it, but its response was lost.
+	}))
+	defer server.Close()
+	worker := dispatch.New(store, telegram.New(server.URL, box), 30*time.Second, 1)
+	if count, err := worker.RunOnce(context.Background()); err != nil || count != 1 {
+		t.Fatalf("unknown send: count=%d error=%v", count, err)
+	}
+	if count, err := worker.RunOnce(context.Background()); err != nil || count != 0 {
+		t.Fatalf("uncertain send reclaimed: count=%d error=%v", count, err)
+	}
+	var status string
+	if err := pool.QueryRow(context.Background(), `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "uncertain" || requests != 1 {
+		t.Fatalf("unknown result was duplicated or mislabeled: status=%s requests=%d error=%v", status, requests, err)
+	}
+}
+
+func TestDefiniteFailureIsTerminalAndAudited(t *testing.T) {
+	store, pool, id := fixture(t)
+	ctx := context.Background()
+	claims, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim: %+v %v", claims, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, claims[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Complete(ctx, claims[0], "failed"); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT status,attempt_count FROM notification_outbox WHERE id=$1`, id).Scan(&status, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	var auditCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM notification_audit WHERE target_id=$1 AND target_type='notification' AND action='failed'`, id).Scan(&auditCount); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || attempts != 1 || auditCount != 1 {
+		t.Fatalf("failure evidence: status=%s attempts=%d audit=%d", status, attempts, auditCount)
+	}
+}
+
+func TestClaimAndCompletionRejectInvalidBoundsAndClosedPool(t *testing.T) {
+	store, pool, _ := fixture(t)
+	ctx := context.Background()
+	for _, input := range []struct {
+		limit int
+		lease time.Duration
+	}{{0, time.Second}, {101, time.Second}, {1, 0}, {1, 6 * time.Minute}} {
+		if _, err := store.Claim(ctx, input.limit, input.lease); err == nil {
+			t.Fatal("invalid claim bounds accepted")
+		}
+	}
+	if err := store.Complete(ctx, dispatch.Claim{}, "invalid"); err == nil {
+		t.Fatal("invalid terminal state accepted")
+	}
+	pool.Close()
+	if _, err := store.Claim(ctx, 1, time.Second); err == nil {
+		t.Fatal("closed pool accepted claim")
+	}
+	if err := store.MarkDispatchStarted(ctx, dispatch.Claim{}); err == nil {
+		t.Fatal("closed pool accepted dispatch start")
+	}
+	if err := store.Complete(ctx, dispatch.Claim{}, "failed"); err == nil {
+		t.Fatal("closed pool accepted completion")
+	}
+}
+
+func TestClaimRollsBackOnMissingTablesAndAuditFailure(t *testing.T) {
+	t.Run("outbox missing", func(t *testing.T) {
+		store, pool, _ := fixture(t)
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_outbox`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Claim(context.Background(), 1, time.Second); err == nil {
+			t.Fatal("claim accepted missing outbox")
+		}
+	})
+	t.Run("claim update failure", func(t *testing.T) {
+		store, pool, id := fixture(t)
+		if _, err := pool.Exec(context.Background(), `CREATE FUNCTION fail_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN IF OLD.status='accepted' THEN RAISE EXCEPTION 'test claim failure'; END IF; RETURN NEW; END $$`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(context.Background(), `CREATE TRIGGER fail_claim BEFORE UPDATE ON notification_outbox
+			FOR EACH ROW EXECUTE FUNCTION fail_claim()`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Claim(context.Background(), 1, time.Second); err == nil {
+			t.Fatal("failed claim update accepted")
+		}
+		var status string
+		if err := pool.QueryRow(context.Background(), `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "accepted" {
+			t.Fatalf("failed claim persisted: %s %v", status, err)
+		}
+	})
+	t.Run("missing bot", func(t *testing.T) {
+		store, pool, _ := fixture(t)
+		if _, err := pool.Exec(context.Background(), `DROP TABLE telegram_bots CASCADE`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Claim(context.Background(), 1, time.Second); err == nil {
+			t.Fatal("claim accepted missing bot credential")
+		}
+	})
+	t.Run("claim audit missing", func(t *testing.T) {
+		store, pool, id := fixture(t)
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_audit`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Claim(context.Background(), 1, time.Second); err == nil {
+			t.Fatal("claim committed without audit")
+		}
+		var status string
+		if err := pool.QueryRow(context.Background(), `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "accepted" {
+			t.Fatalf("unaudited claim persisted: %s %v", status, err)
+		}
+	})
+	t.Run("expiry audit missing", func(t *testing.T) {
+		store, pool, id := fixture(t)
+		ctx := context.Background()
+		claims, err := store.Claim(ctx, 1, time.Second)
+		if err != nil || len(claims) != 1 {
+			t.Fatalf("initial claim: %+v %v", claims, err)
+		}
+		if err := store.MarkDispatchStarted(ctx, claims[0]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET lease_until=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `DROP TABLE notification_audit`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Claim(ctx, 1, time.Second); err == nil {
+			t.Fatal("expiry committed without audit")
+		}
+		var status string
+		if err := pool.QueryRow(ctx, `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "processing" {
+			t.Fatalf("unaudited expiry persisted: %s %v", status, err)
+		}
+	})
+}
+
+func TestDispatchWritesRollBackWhenOutboxOrAuditUnavailable(t *testing.T) {
+	t.Run("outbox missing", func(t *testing.T) {
+		store, pool, _ := fixture(t)
+		claims, err := store.Claim(context.Background(), 1, time.Second)
+		if err != nil || len(claims) != 1 {
+			t.Fatalf("claim: %+v %v", claims, err)
+		}
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_outbox`); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.MarkDispatchStarted(context.Background(), claims[0]); err == nil {
+			t.Fatal("start accepted missing outbox")
+		}
+		if err := store.Complete(context.Background(), claims[0], "failed"); err == nil {
+			t.Fatal("completion accepted missing outbox")
+		}
+	})
+	t.Run("start audit missing", func(t *testing.T) {
+		store, pool, id := fixture(t)
+		claims, err := store.Claim(context.Background(), 1, time.Second)
+		if err != nil || len(claims) != 1 {
+			t.Fatalf("claim: %+v %v", claims, err)
+		}
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_audit`); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.MarkDispatchStarted(context.Background(), claims[0]); err == nil {
+			t.Fatal("start committed without audit")
+		}
+		var started *time.Time
+		if err := pool.QueryRow(context.Background(), `SELECT dispatch_started_at FROM notification_outbox WHERE id=$1`, id).Scan(&started); err != nil || started != nil {
+			t.Fatalf("unaudited start persisted: %v %v", started, err)
+		}
+	})
+	t.Run("completion audit missing", func(t *testing.T) {
+		store, pool, id := fixture(t)
+		claims, err := store.Claim(context.Background(), 1, time.Second)
+		if err != nil || len(claims) != 1 {
+			t.Fatalf("claim: %+v %v", claims, err)
+		}
+		if err := store.MarkDispatchStarted(context.Background(), claims[0]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_audit`); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Complete(context.Background(), claims[0], "failed"); err == nil {
+			t.Fatal("completion committed without audit")
+		}
+		var status string
+		if err := pool.QueryRow(context.Background(), `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "processing" {
+			t.Fatalf("unaudited completion persisted: %s %v", status, err)
+		}
+	})
+}
+
+func TestClaimDueRespectsCanceledContext(t *testing.T) {
+	_, pool, _ := fixture(t)
+	tx, err := pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := claimDue(ctx, tx, 1, time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled claim query: %v", err)
+	}
+}
