@@ -12,6 +12,10 @@ type fakeStore struct {
 	claimErr    error
 	startedErr  error
 	completeErr error
+	reserveErr  error
+	ready       bool
+	retryErr    error
+	retries     int
 	started     int
 	completed   []string
 }
@@ -22,6 +26,16 @@ func (s *fakeStore) Claim(_ context.Context, _ int, _ time.Duration) ([]Claim, e
 func (s *fakeStore) MarkDispatchStarted(_ context.Context, _ Claim) error {
 	s.started++
 	return s.startedErr
+}
+func (s *fakeStore) Reserve(_ context.Context, _ Claim, _, _ time.Duration) (bool, error) {
+	if s.reserveErr != nil {
+		return false, s.reserveErr
+	}
+	return s.ready, nil
+}
+func (s *fakeStore) RetryAfter(_ context.Context, _ Claim, _ time.Duration, _ int) error {
+	s.retries++
+	return s.retryErr
 }
 func (s *fakeStore) Complete(_ context.Context, _ Claim, status string) error {
 	s.completed = append(s.completed, status)
@@ -39,9 +53,9 @@ func (g *fakeGateway) Send(_ context.Context, _ Claim) error {
 }
 
 func TestWorkerBoundsAndResults(t *testing.T) {
-	store := &fakeStore{claims: []Claim{{ID: "one"}, {ID: "two"}}}
+	store := &fakeStore{claims: []Claim{{ID: "one"}, {ID: "two"}}, ready: true}
 	gateway := &fakeGateway{}
-	worker := New(store, gateway, time.Second, 2)
+	worker := New(store, gateway, time.Second, 2, Policy{MaxSendAttempts: 5})
 	count, err := worker.RunOnce(context.Background())
 	if err != nil || count != 2 || gateway.sent != 2 || store.started != 2 || len(store.completed) != 2 || store.completed[0] != "delivered" {
 		t.Fatalf("worker did not send bounded batch: %d %v %+v %+v", count, err, store, gateway)
@@ -62,9 +76,9 @@ func TestWorkerBoundsAndResults(t *testing.T) {
 
 func TestWorkerPropagatesStoreErrorsWithoutSending(t *testing.T) {
 	problem := errors.New("database unavailable")
-	store := &fakeStore{claimErr: problem}
+	store := &fakeStore{claimErr: problem, ready: true}
 	gateway := &fakeGateway{}
-	worker := New(store, gateway, time.Second, 1)
+	worker := New(store, gateway, time.Second, 1, Policy{MaxSendAttempts: 5})
 	if count, err := worker.RunOnce(context.Background()); count != 0 || !errors.Is(err, problem) || gateway.sent != 0 {
 		t.Fatalf("claim failure: %d %v", count, err)
 	}
@@ -76,12 +90,39 @@ func TestWorkerPropagatesStoreErrorsWithoutSending(t *testing.T) {
 	}
 	store.startedErr = nil
 	store.completeErr = problem
-	if count, err := worker.RunOnce(context.Background()); count != 0 || !errors.Is(err, problem) || gateway.sent != 1 {
+	if count, err := worker.RunOnce(context.Background()); count != 1 || !errors.Is(err, problem) || gateway.sent != 1 {
 		t.Fatalf("completion failure hidden: %d %v", count, err)
 	}
 	store.completeErr = nil
 	store.claims = nil
 	if count, err := worker.RunOnce(context.Background()); count != 0 || err != nil {
 		t.Fatalf("empty queue: %d %v", count, err)
+	}
+}
+
+func TestWorkerDefersPacedClaimAndSchedulesRateLimit(t *testing.T) {
+	if message := (RateLimitError{Delay: time.Second}).Error(); message == "" {
+		t.Fatal("rate limit error lacks a safe message")
+	}
+	problem := errors.New("database unavailable")
+	store := &fakeStore{claims: []Claim{{ID: "one"}}}
+	gateway := &fakeGateway{}
+	worker := New(store, gateway, time.Second, 1, Policy{MaxSendAttempts: 2})
+	if count, err := worker.RunOnce(context.Background()); count != 0 || err != nil || gateway.sent != 0 {
+		t.Fatalf("paced work sent: %d %v", count, err)
+	}
+	store.reserveErr = problem
+	if count, err := worker.RunOnce(context.Background()); count != 0 || !errors.Is(err, problem) {
+		t.Fatalf("reserve failure hidden: %d %v", count, err)
+	}
+	store.reserveErr = nil
+	store.ready = true
+	gateway.err = RateLimitError{Delay: time.Second}
+	if count, err := worker.RunOnce(context.Background()); count != 1 || err != nil || store.retries != 1 || len(store.completed) != 0 {
+		t.Fatalf("429 was not scheduled: %d %v", count, err)
+	}
+	store.retryErr = problem
+	if count, err := worker.RunOnce(context.Background()); count != 1 || !errors.Is(err, problem) {
+		t.Fatalf("retry persistence failure hidden: %d %v", count, err)
 	}
 }

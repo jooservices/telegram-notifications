@@ -276,7 +276,7 @@ func TestSubmitRollsBackCapacityQueryAndInsertFailures(t *testing.T) {
 		}
 		if _, err := pool.Exec(ctx, `CREATE VIEW notification_outbox AS SELECT gen_random_uuid() AS id,
 			p.id AS producer_id,'other-key'::text AS idempotency_key,'\x02'::bytea AS payload_hash,
-			broken_status() AS status,now() AS accepted_at FROM notification_producers p`); err != nil {
+			broken_status() AS status,now() AS accepted_at,NULL::text AS failure_reason FROM notification_producers p`); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := store.Submit(ctx, testSubmission(destination.ID)); err == nil {

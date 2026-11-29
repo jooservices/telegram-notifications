@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -42,6 +43,21 @@ func (c *Client) Send(ctx context.Context, claim dispatch.Claim) error {
 		return errors.New("telegram send outcome unknown")
 	}
 	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusTooManyRequests {
+		var limited struct {
+			Parameters struct {
+				RetryAfter int `json:"retry_after"`
+			} `json:"parameters"`
+		}
+		if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&limited); err != nil || limited.Parameters.RetryAfter < 1 {
+			return dispatch.RateLimitError{Delay: time.Second}
+		}
+		seconds := limited.Parameters.RetryAfter
+		if int64(seconds) > math.MaxInt64/int64(time.Second) {
+			seconds = int(math.MaxInt64 / int64(time.Second))
+		}
+		return dispatch.RateLimitError{Delay: time.Duration(seconds) * time.Second}
+	}
 	if response.StatusCode >= 400 && response.StatusCode < 500 {
 		return dispatch.ErrDefiniteFailure
 	}

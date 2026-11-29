@@ -41,9 +41,9 @@ func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]di
 		return nil, err
 	}
 	for index := range claims {
-		if err := tx.QueryRow(ctx, `SELECT d.chat_id,b.token_ciphertext FROM telegram_destinations d
+		if err := tx.QueryRow(ctx, `SELECT d.chat_id,b.token_ciphertext,b.id::text FROM telegram_destinations d
 			JOIN telegram_bots b ON b.id=d.bot_id WHERE d.id=$1`, claims[index].DestinationID).
-			Scan(&claims[index].ChatID, &claims[index].BotSecret); err != nil {
+			Scan(&claims[index].ChatID, &claims[index].BotSecret, &claims[index].BotID); err != nil {
 			return nil, err
 		}
 		if err := audit(ctx, tx, claims[index].ID, "claimed"); err != nil {
@@ -68,7 +68,7 @@ func expireDispatched(ctx context.Context, tx pgx.Tx) ([]string, error) {
 
 func claimDue(ctx context.Context, tx pgx.Tx, limit int, lease time.Duration) ([]dispatch.Claim, error) {
 	rows, err := tx.Query(ctx, `WITH due AS (
-		SELECT id FROM notification_outbox WHERE status='accepted'
+		SELECT id FROM notification_outbox WHERE (status='accepted' AND next_attempt_at<=clock_timestamp())
 		OR (status='processing' AND lease_until<=now() AND dispatch_started_at IS NULL)
 		ORDER BY accepted_at,id FOR UPDATE SKIP LOCKED LIMIT $1)
 		UPDATE notification_outbox o SET status='processing',lease_token=gen_random_uuid(),
@@ -85,6 +85,65 @@ func claimDue(ctx context.Context, tx pgx.Tx, limit int, lease time.Duration) ([
 	})
 }
 
+// Reserve serializes bot and destination slots across every worker replica.
+// It releases an unstarted claim when either slot is not due.
+func (s *Store) Reserve(ctx context.Context, claim dispatch.Claim, botInterval, destinationInterval time.Duration) (bool, error) {
+	if botInterval < 0 || destinationInterval < 0 || botInterval > time.Minute || destinationInterval > time.Minute {
+		return false, errors.New("invalid pace interval")
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1246642004,11)`); err != nil {
+		return false, err
+	}
+	var active bool
+	err = tx.QueryRow(ctx, `SELECT true FROM notification_outbox WHERE id=$1 AND lease_token=$2
+		AND status='processing' AND lease_until>clock_timestamp() AND dispatch_started_at IS NULL FOR UPDATE`, claim.ID, claim.Token).Scan(&active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, dispatch.ErrStaleClaim
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, slot := range []struct{ scope, id string }{{"bot", claim.BotID}, {"destination", claim.DestinationID}} {
+		if _, err := tx.Exec(ctx, `INSERT INTO notification_rate_limits(scope,entity_id,next_at)
+			VALUES($1,$2,clock_timestamp()) ON CONFLICT DO NOTHING`, slot.scope, slot.id); err != nil {
+			return false, err
+		}
+	}
+	var botNext, destinationNext, now time.Time
+	if err := tx.QueryRow(ctx, `SELECT b.next_at,d.next_at,clock_timestamp()
+		FROM notification_rate_limits b CROSS JOIN notification_rate_limits d
+		WHERE b.scope='bot' AND b.entity_id=$1 AND d.scope='destination' AND d.entity_id=$2`,
+		claim.BotID, claim.DestinationID).Scan(&botNext, &destinationNext, &now); err != nil {
+		return false, err
+	}
+	if botNext.After(now) || destinationNext.After(now) {
+		due := botNext
+		if destinationNext.After(due) {
+			due = destinationNext
+		}
+		if _, err := tx.Exec(ctx, `UPDATE notification_outbox SET status='accepted',lease_token=NULL,
+			lease_until=NULL,next_attempt_at=$3 WHERE id=$1 AND lease_token=$2`, claim.ID, claim.Token, due); err != nil {
+			return false, err
+		}
+		if err := audit(ctx, tx, claim.ID, "paced"); err != nil {
+			return false, err
+		}
+		return false, tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE notification_rate_limits SET next_at=clock_timestamp()+
+		(CASE WHEN scope='bot' THEN $3::double precision ELSE $4::double precision END * interval '1 second')
+		WHERE (scope='bot' AND entity_id=$1) OR (scope='destination' AND entity_id=$2)`,
+		claim.BotID, claim.DestinationID, botInterval.Seconds(), destinationInterval.Seconds()); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
+}
+
 func (s *Store) MarkDispatchStarted(ctx context.Context, claim dispatch.Claim) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -92,7 +151,8 @@ func (s *Store) MarkDispatchStarted(ctx context.Context, claim dispatch.Claim) e
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var id string
-	err = tx.QueryRow(ctx, `UPDATE notification_outbox SET dispatch_started_at=now()
+	err = tx.QueryRow(ctx, `UPDATE notification_outbox SET dispatch_started_at=clock_timestamp(),
+		send_attempt_count=send_attempt_count+1
 		WHERE id=$1 AND lease_token=$2 AND status='processing' AND lease_until>now()
 		AND dispatch_started_at IS NULL RETURNING id::text`, claim.ID, claim.Token).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -102,6 +162,54 @@ func (s *Store) MarkDispatchStarted(ctx context.Context, claim dispatch.Claim) e
 		return err
 	}
 	if err := audit(ctx, tx, id, "dispatch_started"); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// RetryAfter handles a Telegram 429, which confirms that this attempt was not sent.
+// The claim, shared pacing slots, and terminal receipt change in one transaction.
+func (s *Store) RetryAfter(ctx context.Context, claim dispatch.Claim, delay time.Duration, maxAttempts int) error {
+	if delay <= 0 || maxAttempts < 1 || maxAttempts > 20 {
+		return errors.New("invalid retry policy")
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1246642004,11)`); err != nil {
+		return err
+	}
+	var attempts int
+	var due time.Time
+	err = tx.QueryRow(ctx, `SELECT send_attempt_count,clock_timestamp()+($3::double precision * interval '1 second')
+		FROM notification_outbox WHERE id=$1 AND lease_token=$2
+		AND status='processing' AND lease_until>clock_timestamp() AND dispatch_started_at IS NOT NULL
+		FOR UPDATE`, claim.ID, claim.Token, delay.Seconds()).Scan(&attempts, &due)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return dispatch.ErrStaleClaim
+	}
+	if err != nil {
+		return err
+	}
+	for _, slot := range []struct{ scope, id string }{{"bot", claim.BotID}, {"destination", claim.DestinationID}} {
+		if _, err := tx.Exec(ctx, `INSERT INTO notification_rate_limits(scope,entity_id,next_at)
+			VALUES($1,$2,$3) ON CONFLICT(scope,entity_id) DO UPDATE SET next_at=GREATEST(notification_rate_limits.next_at,EXCLUDED.next_at)`, slot.scope, slot.id, due); err != nil {
+			return err
+		}
+	}
+	status, action := "accepted", "retry_scheduled"
+	if attempts >= maxAttempts {
+		status, action = "failed", "retry_exhausted"
+	}
+	if _, err := tx.Exec(ctx, `UPDATE notification_outbox SET status=$3,lease_token=NULL,lease_until=NULL,
+		dispatch_started_at=NULL,next_attempt_at=$4,completed_at=CASE WHEN $3='failed' THEN clock_timestamp() ELSE NULL END,
+		failure_reason=CASE WHEN $3='failed' THEN 'rate_limit_exhausted' ELSE NULL END
+		WHERE id=$1 AND lease_token=$2`, claim.ID, claim.Token, status, due); err != nil {
+		return err
+	}
+	if err := audit(ctx, tx, claim.ID, action); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -118,7 +226,9 @@ func (s *Store) Complete(ctx context.Context, claim dispatch.Claim, status strin
 	defer func() { _ = tx.Rollback(ctx) }()
 	var id string
 	err = tx.QueryRow(ctx, `UPDATE notification_outbox SET status=$3,completed_at=now(),
-		lease_token=NULL,lease_until=NULL WHERE id=$1 AND lease_token=$2
+		lease_token=NULL,lease_until=NULL,
+		failure_reason=CASE WHEN $3='failed' THEN 'delivery_rejected' ELSE NULL END
+		WHERE id=$1 AND lease_token=$2
 		AND status='processing' AND lease_until>now() AND dispatch_started_at IS NOT NULL
 		RETURNING id::text`, claim.ID, claim.Token, status).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {

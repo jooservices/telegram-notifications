@@ -15,6 +15,7 @@ type Claim struct {
 	Token         string
 	Text          string
 	DestinationID string
+	BotID         string
 	ChatID        string
 	BotSecret     []byte
 	Attempt       int
@@ -23,9 +24,15 @@ type Claim struct {
 
 type Store interface {
 	Claim(context.Context, int, time.Duration) ([]Claim, error)
+	Reserve(context.Context, Claim, time.Duration, time.Duration) (bool, error)
 	MarkDispatchStarted(context.Context, Claim) error
+	RetryAfter(context.Context, Claim, time.Duration, int) error
 	Complete(context.Context, Claim, string) error
 }
+
+type RateLimitError struct{ Delay time.Duration }
+
+func (e RateLimitError) Error() string { return "telegram rate limited the send" }
 
 // Gateway performs one send attempt. An error may mean Telegram accepted it;
 // the worker therefore records an uncertain result and never retries it here.
@@ -38,10 +45,17 @@ type Worker struct {
 	gateway Gateway
 	lease   time.Duration
 	batch   int
+	policy  Policy
 }
 
-func New(store Store, gateway Gateway, lease time.Duration, batch int) *Worker {
-	return &Worker{store: store, gateway: gateway, lease: lease, batch: batch}
+type Policy struct {
+	BotInterval         time.Duration
+	DestinationInterval time.Duration
+	MaxSendAttempts     int
+}
+
+func New(store Store, gateway Gateway, lease time.Duration, batch int, policy Policy) *Worker {
+	return &Worker{store: store, gateway: gateway, lease: lease, batch: batch, policy: policy}
 }
 
 // RunOnce processes one bounded batch. It does not hide a failed database write.
@@ -50,20 +64,36 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	for index, claim := range claims {
-		if err := w.store.MarkDispatchStarted(ctx, claim); err != nil {
-			return index, err
+	attempted := 0
+	for _, claim := range claims {
+		ready, err := w.store.Reserve(ctx, claim, w.policy.BotInterval, w.policy.DestinationInterval)
+		if err != nil {
+			return attempted, err
 		}
+		if !ready {
+			continue
+		}
+		if err := w.store.MarkDispatchStarted(ctx, claim); err != nil {
+			return attempted, err
+		}
+		attempted++
 		status := "delivered"
 		if err := w.gateway.Send(ctx, claim); err != nil {
+			var limited RateLimitError
+			if errors.As(err, &limited) {
+				if err := w.store.RetryAfter(ctx, claim, limited.Delay, w.policy.MaxSendAttempts); err != nil {
+					return attempted, err
+				}
+				continue
+			}
 			status = "uncertain"
 			if errors.Is(err, ErrDefiniteFailure) {
 				status = "failed"
 			}
 		}
 		if err := w.store.Complete(ctx, claim, status); err != nil {
-			return index, err
+			return attempted, err
 		}
 	}
-	return len(claims), nil
+	return attempted, nil
 }

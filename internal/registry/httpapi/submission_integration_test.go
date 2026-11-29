@@ -38,13 +38,47 @@ func TestProducerReceiptShowsWorkerDelivery_AC1(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &receipt); err != nil {
 		t.Fatal(err)
 	}
-	worker := dispatch.New(dispatchdb.New(fixture.pool), receiptGateway{}, 30*time.Second, 1)
+	worker := dispatch.New(dispatchdb.New(fixture.pool), receiptGateway{}, 30*time.Second, 1, dispatch.Policy{MaxSendAttempts: 5})
 	if count, err := worker.RunOnce(context.Background()); err != nil || count != 1 {
 		t.Fatalf("worker: count=%d error=%v", count, err)
 	}
 	status, body = fixture.requestWithKey(t, http.MethodGet, "/v1/producer/notifications/"+receipt.ID, "", identity.APIKey)
 	if status != http.StatusOK || !strings.Contains(body, `"status":"delivered"`) {
 		t.Fatalf("delivery receipt invisible: %d %s", status, body)
+	}
+}
+
+func TestProducerReceiptShowsSafeRateLimitExhaustionReason(t *testing.T) {
+	fixture, destination := producerFixtureCapacity(t, 1)
+	identity := createProducer(t, fixture, fmt.Sprintf("exhaustion_%d", time.Now().UnixNano()))
+	grantProducer(t, fixture, identity.ID, destination.ID)
+	request := fmt.Sprintf(`{"destination_id":%q,"text":"hello"}`, destination.ID)
+	status, body := fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, "retry-receipt-001")
+	if status != http.StatusAccepted {
+		t.Fatalf("submission: %d %s", status, body)
+	}
+	var receipt producer.Receipt
+	if err := json.Unmarshal([]byte(body), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	store := dispatchdb.New(fixture.pool)
+	claims, err := store.Claim(context.Background(), 1, 30*time.Second)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim: %+v %v", claims, err)
+	}
+	if err := store.MarkDispatchStarted(context.Background(), claims[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RetryAfter(context.Background(), claims[0], time.Second, 1); err != nil {
+		t.Fatal(err)
+	}
+	status, body = fixture.requestWithKey(t, http.MethodGet, "/v1/producer/notifications/"+receipt.ID, "", identity.APIKey)
+	if status != http.StatusOK || !strings.Contains(body, `"status":"failed"`) || !strings.Contains(body, `"reason":"rate_limit_exhausted"`) {
+		t.Fatalf("exhaustion receipt invisible: %d %s", status, body)
+	}
+	status, body = fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, "retry-receipt-001")
+	if status != http.StatusAccepted || !strings.Contains(body, `"reason":"rate_limit_exhausted"`) {
+		t.Fatalf("replay lost exhaustion receipt: %d %s", status, body)
 	}
 }
 

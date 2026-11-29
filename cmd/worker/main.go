@@ -38,7 +38,8 @@ func run(ctx context.Context) error {
 		return errors.New("invalid PostgreSQL connection settings")
 	}
 	defer pool.Close()
-	worker := dispatch.New(dispatchdb.New(pool), telegram.New("https://api.telegram.org", registry.NewAESBox(settings.RegistryKey)), 30*time.Second, 1)
+	worker := dispatch.New(dispatchdb.New(pool), telegram.New("https://api.telegram.org", registry.NewAESBox(settings.RegistryKey)), 30*time.Second, 1,
+		dispatch.Policy{BotInterval: settings.BotMinInterval, DestinationInterval: settings.DestinationMinInterval, MaxSendAttempts: settings.MaxSendAttempts})
 	count, err := worker.RunOnce(ctx)
 	if err == nil {
 		log.Printf("processed %d notification", count)

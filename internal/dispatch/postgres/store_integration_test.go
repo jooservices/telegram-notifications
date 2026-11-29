@@ -217,7 +217,7 @@ func TestOneShotWorkerThroughRealOutboxAndMockTelegram(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":42}}`))
 	}))
 	defer server.Close()
-	worker := dispatch.New(store, telegram.New(server.URL, box), 30*time.Second, 1)
+	worker := dispatch.New(store, telegram.New(server.URL, box), 30*time.Second, 1, dispatch.Policy{MaxSendAttempts: 5})
 	if count, err := worker.RunOnce(context.Background()); err != nil || count != 1 || requests != 1 {
 		t.Fatalf("one-shot delivery: count=%d requests=%d error=%v", count, requests, err)
 	}
@@ -246,7 +246,7 @@ func TestLostTelegramResponseDoesNotAutomaticallySendTwice(t *testing.T) {
 		_, _ = w.Write([]byte("{")) // Telegram may have sent it, but its response was lost.
 	}))
 	defer server.Close()
-	worker := dispatch.New(store, telegram.New(server.URL, box), 30*time.Second, 1)
+	worker := dispatch.New(store, telegram.New(server.URL, box), 30*time.Second, 1, dispatch.Policy{MaxSendAttempts: 5})
 	if count, err := worker.RunOnce(context.Background()); err != nil || count != 1 {
 		t.Fatalf("unknown send: count=%d error=%v", count, err)
 	}
@@ -288,7 +288,7 @@ func TestDefiniteFailureIsTerminalAndAudited(t *testing.T) {
 
 func TestWorkerClassifiesUnreadableCredentialAsFailed(t *testing.T) {
 	store, pool, id := fixture(t) // Fixture token is deliberately not valid AES-GCM ciphertext.
-	worker := dispatch.New(store, telegram.New("http://127.0.0.1:1", registry.NewAESBox([32]byte{1})), 30*time.Second, 1)
+	worker := dispatch.New(store, telegram.New("http://127.0.0.1:1", registry.NewAESBox([32]byte{1})), 30*time.Second, 1, dispatch.Policy{MaxSendAttempts: 5})
 	if count, err := worker.RunOnce(context.Background()); err != nil || count != 1 {
 		t.Fatalf("credential failure: count=%d error=%v", count, err)
 	}
@@ -468,4 +468,340 @@ func TestClaimDueRespectsCanceledContext(t *testing.T) {
 	if _, err := claimDue(ctx, tx, 1, time.Second); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled claim query: %v", err)
 	}
+}
+
+func TestTwoReplicasShareBotAndDestinationPacing_AC1(t *testing.T) {
+	store, pool, _ := fixture(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_outbox(producer_id,destination_id,text)
+		SELECT producer_id,destination_id,'second' FROM notification_outbox LIMIT 1`); err != nil {
+		t.Fatal(err)
+	}
+	var botID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM telegram_bots LIMIT 1`).Scan(&botID); err != nil {
+		t.Fatal(err)
+	}
+	box := registry.NewAESBox([32]byte{1})
+	sealed, err := box.Seal("123:token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE telegram_bots SET token_ciphertext=$1 WHERE id=$2`, sealed, botID); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var sent []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		sent = append(sent, time.Now())
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":42}}`))
+	}))
+	defer server.Close()
+	policy := dispatch.Policy{BotInterval: 200 * time.Millisecond, DestinationInterval: 350 * time.Millisecond, MaxSendAttempts: 3}
+	worker1 := dispatch.New(store, telegram.New(server.URL, box), 30*time.Second, 1, policy)
+	worker2 := dispatch.New(New(pool), telegram.New(server.URL, box), 30*time.Second, 1, policy)
+	var group sync.WaitGroup
+	for _, worker := range []*dispatch.Worker{worker1, worker2} {
+		group.Add(1)
+		go func(worker *dispatch.Worker) {
+			defer group.Done()
+			if _, err := worker.RunOnce(ctx); err != nil {
+				t.Errorf("replica dispatch: %v", err)
+			}
+		}(worker)
+	}
+	group.Wait()
+	mu.Lock()
+	firstCount := len(sent)
+	mu.Unlock()
+	if firstCount != 1 {
+		t.Fatalf("concurrent replicas sent %d before pacing interval", firstCount)
+	}
+	if count, err := worker2.RunOnce(ctx); err != nil || count != 0 {
+		t.Fatalf("due work sent early: count=%d err=%v", count, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if count, err := worker1.RunOnce(ctx); err != nil {
+			t.Fatal(err)
+		} else if count == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("paced notification never became due")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != 2 || sent[1].Sub(sent[0]) < 300*time.Millisecond {
+		t.Fatalf("shared pacing not enforced: %v", sent)
+	}
+}
+
+func TestTelegram429SchedulesRetryThenExhausts_AC2_AC3(t *testing.T) {
+	store, pool, id := fixture(t)
+	ctx := context.Background()
+	box := registry.NewAESBox([32]byte{1})
+	sealed, err := box.Seal("123:token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE telegram_bots SET token_ciphertext=$1`, sealed); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var calls []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		calls = append(calls, time.Now())
+		mu.Unlock()
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"parameters":{"retry_after":1}}`))
+	}))
+	defer server.Close()
+	worker := dispatch.New(store, telegram.New(server.URL, box), 30*time.Second, 1,
+		dispatch.Policy{BotInterval: 100 * time.Millisecond, DestinationInterval: 100 * time.Millisecond, MaxSendAttempts: 2})
+	if count, err := worker.RunOnce(ctx); err != nil || count != 1 {
+		t.Fatalf("first 429: %d %v", count, err)
+	}
+	var status, reason string
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT status,coalesce(failure_reason,''),send_attempt_count FROM notification_outbox WHERE id=$1`, id).Scan(&status, &reason, &attempts); err != nil || status != "accepted" || reason != "" || attempts != 1 {
+		t.Fatalf("retry receipt: status=%s reason=%s attempts=%d err=%v", status, reason, attempts, err)
+	}
+	if count, err := worker.RunOnce(ctx); err != nil || count != 0 {
+		t.Fatalf("429 retried early: %d %v", count, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if count, err := worker.RunOnce(ctx); err != nil {
+			t.Fatal(err)
+		} else if count == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("429 retry never became due")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(calls) != 2 || calls[1].Sub(calls[0]) < 950*time.Millisecond {
+		t.Fatalf("429 retry violated retry_after: %v", calls)
+	}
+	mu.Unlock()
+	if err := pool.QueryRow(ctx, `SELECT status,coalesce(failure_reason,''),send_attempt_count FROM notification_outbox WHERE id=$1`, id).Scan(&status, &reason, &attempts); err != nil || status != "failed" || reason != "rate_limit_exhausted" || attempts != 2 {
+		t.Fatalf("exhausted receipt: status=%s reason=%s attempts=%d err=%v", status, reason, attempts, err)
+	}
+	if count, err := worker.RunOnce(ctx); err != nil || count != 0 {
+		t.Fatalf("exhausted work reclaimed: %d %v", count, err)
+	}
+	var audits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM notification_audit WHERE target_id=$1 AND action IN ('retry_scheduled','retry_exhausted')`, id).Scan(&audits); err != nil || audits != 2 {
+		t.Fatalf("retry audit: %d %v", audits, err)
+	}
+}
+
+func TestPacingRejectsStaleClaimsAndInvalidRetryPolicy(t *testing.T) {
+	store, _, _ := fixture(t)
+	ctx := context.Background()
+	claims, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim: %+v %v", claims, err)
+	}
+	if _, err := store.Reserve(ctx, claims[0], -time.Second, 0); err == nil {
+		t.Fatal("invalid pace accepted")
+	}
+	if err := store.RetryAfter(ctx, claims[0], 0, 2); err == nil {
+		t.Fatal("invalid retry delay accepted")
+	}
+	if err := store.RetryAfter(ctx, claims[0], time.Second, 0); err == nil {
+		t.Fatal("invalid retry budget accepted")
+	}
+	stale := claims[0]
+	stale.Token = "00000000-0000-0000-0000-000000000000"
+	if _, err := store.Reserve(ctx, stale, 0, 0); !errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("stale reservation accepted: %v", err)
+	}
+	if err := store.RetryAfter(ctx, stale, time.Second, 2); !errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("stale 429 accepted: %v", err)
+	}
+}
+
+func pacingClaim(t *testing.T) (*Store, *pgxpool.Pool, dispatch.Claim) {
+	t.Helper()
+	store, pool, _ := fixture(t)
+	claims, err := store.Claim(context.Background(), 1, 30*time.Second)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim: %+v %v", claims, err)
+	}
+	return store, pool, claims[0]
+}
+
+func failOnUpdate(t *testing.T, pool *pgxpool.Pool, table, condition string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, fmt.Sprintf(`CREATE FUNCTION fail_update() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN IF %s THEN RAISE EXCEPTION 'injected update failure'; END IF; RETURN NEW; END $$`, condition)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TRIGGER fail_update BEFORE UPDATE ON `+table+` FOR EACH ROW EXECUTE FUNCTION fail_update()`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReserveRollsBackAtEveryDatabaseBoundary(t *testing.T) {
+	t.Run("begin", func(t *testing.T) {
+		store, pool, claim := pacingClaim(t)
+		pool.Close()
+		if _, err := store.Reserve(context.Background(), claim, 0, 0); err == nil {
+			t.Fatal("closed pool accepted reservation")
+		}
+	})
+	t.Run("advisory lock", func(t *testing.T) {
+		store, pool, claim := pacingClaim(t)
+		tx, err := pool.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if _, err := tx.Exec(context.Background(), `SELECT pg_advisory_xact_lock(1246642004,11)`); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if _, err := store.Reserve(ctx, claim, 0, 0); err == nil {
+			t.Fatal("locked reservation succeeded")
+		}
+	})
+	t.Run("claim query", func(t *testing.T) {
+		store, pool, claim := pacingClaim(t)
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_outbox`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Reserve(context.Background(), claim, 0, 0); err == nil {
+			t.Fatal("missing outbox accepted")
+		}
+	})
+	t.Run("slot insert", func(t *testing.T) {
+		store, pool, claim := pacingClaim(t)
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_rate_limits`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Reserve(context.Background(), claim, 0, 0); err == nil {
+			t.Fatal("missing slots accepted")
+		}
+	})
+	t.Run("slot lookup", func(t *testing.T) {
+		store, pool, claim := pacingClaim(t)
+		if _, err := pool.Exec(context.Background(), `CREATE FUNCTION skip_slot() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(context.Background(), `CREATE TRIGGER skip_slot BEFORE INSERT ON notification_rate_limits FOR EACH ROW EXECUTE FUNCTION skip_slot()`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Reserve(context.Background(), claim, 0, 0); err == nil {
+			t.Fatal("missing slot rows accepted")
+		}
+	})
+	t.Run("slot update", func(t *testing.T) {
+		store, pool, claim := pacingClaim(t)
+		failOnUpdate(t, pool, "notification_rate_limits", "true")
+		if _, err := store.Reserve(context.Background(), claim, time.Second, time.Second); err == nil {
+			t.Fatal("failed slot update accepted")
+		}
+	})
+	for _, tc := range []struct {
+		name, table, condition string
+		dropAudit              bool
+	}{
+		{"release update", "notification_outbox", "NEW.status='accepted'", false},
+		{"release audit", "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, pool, claim := pacingClaim(t)
+			if _, err := pool.Exec(context.Background(), `INSERT INTO notification_rate_limits(scope,entity_id,next_at) VALUES('bot',$1,clock_timestamp()+interval '10 seconds')`, claim.BotID); err != nil {
+				t.Fatal(err)
+			}
+			if tc.dropAudit {
+				if _, err := pool.Exec(context.Background(), `DROP TABLE notification_audit`); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				failOnUpdate(t, pool, tc.table, tc.condition)
+			}
+			if _, err := store.Reserve(context.Background(), claim, time.Second, time.Second); err == nil {
+				t.Fatal("failed paced release accepted")
+			}
+		})
+	}
+}
+
+func TestRetryAfterRollsBackAtEveryDatabaseBoundary(t *testing.T) {
+	prepare := func(t *testing.T) (*Store, *pgxpool.Pool, dispatch.Claim) {
+		t.Helper()
+		store, pool, claim := pacingClaim(t)
+		if err := store.MarkDispatchStarted(context.Background(), claim); err != nil {
+			t.Fatal(err)
+		}
+		return store, pool, claim
+	}
+	t.Run("begin", func(t *testing.T) {
+		store, pool, claim := prepare(t)
+		pool.Close()
+		if err := store.RetryAfter(context.Background(), claim, time.Second, 2); err == nil {
+			t.Fatal("closed pool accepted retry")
+		}
+	})
+	t.Run("advisory lock", func(t *testing.T) {
+		store, pool, claim := prepare(t)
+		tx, err := pool.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(context.Background()) }()
+		if _, err := tx.Exec(context.Background(), `SELECT pg_advisory_xact_lock(1246642004,11)`); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		if err := store.RetryAfter(ctx, claim, time.Second, 2); err == nil {
+			t.Fatal("locked retry succeeded")
+		}
+	})
+	t.Run("claim query", func(t *testing.T) {
+		store, pool, claim := prepare(t)
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_outbox`); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RetryAfter(context.Background(), claim, time.Second, 2); err == nil {
+			t.Fatal("missing outbox accepted")
+		}
+	})
+	t.Run("slot insert", func(t *testing.T) {
+		store, pool, claim := prepare(t)
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_rate_limits`); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RetryAfter(context.Background(), claim, time.Second, 2); err == nil {
+			t.Fatal("missing slots accepted")
+		}
+	})
+	t.Run("receipt update", func(t *testing.T) {
+		store, pool, claim := prepare(t)
+		failOnUpdate(t, pool, "notification_outbox", "true")
+		if err := store.RetryAfter(context.Background(), claim, time.Second, 2); err == nil {
+			t.Fatal("failed receipt update accepted")
+		}
+	})
+	t.Run("audit", func(t *testing.T) {
+		store, pool, claim := prepare(t)
+		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_audit`); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RetryAfter(context.Background(), claim, time.Second, 2); err == nil {
+			t.Fatal("missing audit accepted")
+		}
+	})
 }
