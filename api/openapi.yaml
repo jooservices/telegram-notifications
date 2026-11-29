@@ -331,7 +331,7 @@ paths:
     post:
       operationId: submitNotification
       summary: Persist a text notification with producer-scoped idempotency
-      description: A repeat of the same key and payload returns the original receipt. A changed payload with that key returns 409. Accepted is not delivered.
+      description: While receipt metadata is retained, a repeat of the same key and payload returns the original receipt; a changed payload returns 409. After metadata retention expires, the key can create a new notification. Accepted is not delivered.
       security:
         - producerBearer: []
       parameters:

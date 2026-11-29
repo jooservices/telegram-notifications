@@ -19,6 +19,7 @@ import (
 	dispatchdb "github.com/jooservices/telegram-notifications/internal/dispatch/postgres"
 	"github.com/jooservices/telegram-notifications/internal/producer"
 	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
+	"github.com/jooservices/telegram-notifications/internal/retention"
 )
 
 type receiptGateway struct{}
@@ -128,6 +129,52 @@ func TestOperatorTraceShowsMessageAndAttemptHistoryWithoutSecrets_AC2(t *testing
 	}
 	if status, _ := fixture.request(t, http.MethodGet, "/v1/operator/notifications/00000000-0000-0000-0000-000000000000", "", true); status != http.StatusNotFound {
 		t.Fatalf("missing trace: %d", status)
+	}
+}
+
+func TestRetentionBoundsReceiptAndIdempotencyLifetime_AC3(t *testing.T) {
+	fixture, destination := producerFixtureCapacity(t, 5)
+	identity := createProducer(t, fixture, fmt.Sprintf("expiry_%d", time.Now().UnixNano()))
+	grantProducer(t, fixture, identity.ID, destination.ID)
+	request := fmt.Sprintf(`{"destination_id":%q,"text":"private text"}`, destination.ID)
+	const replayID = "retention-receipt-001"
+	status, body := fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, replayID)
+	if status != http.StatusAccepted {
+		t.Fatalf("submission: %d %s", status, body)
+	}
+	var original producer.Receipt
+	if err := json.Unmarshal([]byte(body), &original); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := fixture.pool.Exec(ctx, `UPDATE notification_outbox SET status='delivered',completed_at=now()-interval '31 days',telegram_message_id=42 WHERE id=$1`, original.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retention.New(fixture.pool).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var text *string
+	if err := fixture.pool.QueryRow(ctx, `SELECT text FROM notification_outbox WHERE id=$1`, original.ID).Scan(&text); err != nil || text != nil {
+		t.Fatalf("expired text retained: %v %v", text, err)
+	}
+	status, body = fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, replayID)
+	var replay producer.Receipt
+	if err := json.Unmarshal([]byte(body), &replay); status != http.StatusAccepted || err != nil || replay.ID != original.ID {
+		t.Fatalf("replay before metadata expiry changed identity: %d %+v %v", status, replay, err)
+	}
+	if _, err := fixture.pool.Exec(ctx, `UPDATE notification_outbox SET completed_at=now()-interval '91 days' WHERE id=$1`, original.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retention.New(fixture.pool).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := fixture.requestWithKey(t, http.MethodGet, "/v1/producer/notifications/"+original.ID, "", identity.APIKey); status != http.StatusNotFound {
+		t.Fatalf("expired receipt still visible: %d", status)
+	}
+	status, body = fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, replayID)
+	var fresh producer.Receipt
+	if err := json.Unmarshal([]byte(body), &fresh); status != http.StatusAccepted || err != nil || fresh.ID == original.ID || fresh.Status != "accepted" {
+		t.Fatalf("expired idempotency identity persisted: %d %+v %v", status, fresh, err)
 	}
 }
 
