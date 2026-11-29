@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram notifications retention cleanup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=telegram-notifications
+EnvironmentFile=/etc/telegram-notifications/telegram-notifications.env
+ExecStart=/opt/telegram-notifications/bin/telegram-notifications-retention
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

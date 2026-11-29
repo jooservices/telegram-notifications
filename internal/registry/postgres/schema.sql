@@ -28,8 +28,16 @@ CREATE TABLE IF NOT EXISTS notification_producers (
     name text NOT NULL UNIQUE,
     key_hash bytea NOT NULL UNIQUE,
     status text NOT NULL CHECK (status IN ('active', 'disabled')),
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT now(),
+    text_retention_days integer NOT NULL DEFAULT 30,
+    metadata_retention_days integer NOT NULL DEFAULT 90
 );
+
+ALTER TABLE notification_producers ADD COLUMN IF NOT EXISTS text_retention_days integer NOT NULL DEFAULT 30;
+ALTER TABLE notification_producers ADD COLUMN IF NOT EXISTS metadata_retention_days integer NOT NULL DEFAULT 90;
+ALTER TABLE notification_producers DROP CONSTRAINT IF EXISTS notification_producers_retention_check;
+ALTER TABLE notification_producers ADD CONSTRAINT notification_producers_retention_check
+    CHECK (text_retention_days BETWEEN 1 AND 30 AND metadata_retention_days BETWEEN text_retention_days AND 90);
 
 CREATE TABLE IF NOT EXISTS notification_grants (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -47,14 +55,19 @@ CREATE TABLE IF NOT EXISTS notification_audit (
     target_type text NOT NULL,
     target_id uuid NOT NULL,
     action text NOT NULL,
-    occurred_at timestamptz NOT NULL DEFAULT now()
+    occurred_at timestamptz NOT NULL DEFAULT now(),
+    send_attempt_number integer,
+    telegram_message_id bigint
 );
+
+ALTER TABLE notification_audit ADD COLUMN IF NOT EXISTS send_attempt_number integer;
+ALTER TABLE notification_audit ADD COLUMN IF NOT EXISTS telegram_message_id bigint;
 
 CREATE TABLE IF NOT EXISTS notification_outbox (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     producer_id uuid NOT NULL REFERENCES notification_producers(id),
     destination_id uuid NOT NULL REFERENCES telegram_destinations(id),
-    text text NOT NULL CHECK (length(text) BETWEEN 1 AND 4096),
+    text text,
     status text NOT NULL DEFAULT 'accepted' CHECK (status IN ('accepted', 'processing', 'delivered', 'failed', 'uncertain')),
     accepted_at timestamptz NOT NULL DEFAULT now(),
     idempotency_key text,
@@ -66,7 +79,8 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     send_attempt_count integer NOT NULL DEFAULT 0 CHECK (send_attempt_count >= 0),
     next_attempt_at timestamptz NOT NULL DEFAULT now(),
     completed_at timestamptz,
-    failure_reason text
+    failure_reason text,
+    telegram_message_id bigint
 );
 
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS idempotency_key text;
@@ -79,6 +93,12 @@ ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS send_attempt_count inte
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS next_attempt_at timestamptz NOT NULL DEFAULT now();
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS completed_at timestamptz;
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS failure_reason text;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS telegram_message_id bigint;
+ALTER TABLE notification_outbox ALTER COLUMN text DROP NOT NULL;
+ALTER TABLE notification_outbox DROP CONSTRAINT IF EXISTS notification_outbox_text_check;
+ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_text_check
+    CHECK ((text IS NULL AND status IN ('delivered', 'failed', 'uncertain'))
+        OR (text IS NOT NULL AND length(text) BETWEEN 1 AND 4096));
 ALTER TABLE notification_outbox DROP CONSTRAINT IF EXISTS notification_outbox_status_check;
 ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_status_check
     CHECK (status IN ('accepted', 'processing', 'delivered', 'failed', 'uncertain'));
@@ -99,4 +119,6 @@ CREATE TABLE IF NOT EXISTS notification_rate_limits (
 );
 
 CREATE INDEX IF NOT EXISTS notification_outbox_accepted_at_idx ON notification_outbox (accepted_at);
+CREATE INDEX IF NOT EXISTS notification_outbox_completed_at_idx ON notification_outbox (completed_at) WHERE completed_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS notification_audit_target_idx ON notification_audit (target_type, target_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS notification_audit_occurred_at_idx ON notification_audit (occurred_at);

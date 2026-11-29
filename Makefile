@@ -3,6 +3,7 @@
 build:
 	go build -o bin/telegram-notifications-api ./cmd/api
 	go build -o bin/telegram-notifications-worker ./cmd/worker
+	go build -o bin/telegram-notifications-retention ./cmd/retention
 
 migrate:
 	@test -n "$$DATABASE_URL" || (echo 'DATABASE_URL is required' >&2; exit 1)

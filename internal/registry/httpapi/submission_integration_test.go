@@ -19,11 +19,12 @@ import (
 	dispatchdb "github.com/jooservices/telegram-notifications/internal/dispatch/postgres"
 	"github.com/jooservices/telegram-notifications/internal/producer"
 	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
+	"github.com/jooservices/telegram-notifications/internal/retention"
 )
 
 type receiptGateway struct{}
 
-func (receiptGateway) Send(context.Context, dispatch.Claim) error { return nil }
+func (receiptGateway) Send(context.Context, dispatch.Claim) (int64, error) { return 42, nil }
 
 func TestProducerReceiptShowsWorkerDelivery_AC1(t *testing.T) {
 	fixture, destination := producerFixtureCapacity(t, 1)
@@ -79,6 +80,101 @@ func TestProducerReceiptShowsSafeRateLimitExhaustionReason(t *testing.T) {
 	status, body = fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, "retry-receipt-001")
 	if status != http.StatusAccepted || !strings.Contains(body, `"reason":"rate_limit_exhausted"`) {
 		t.Fatalf("replay lost exhaustion receipt: %d %s", status, body)
+	}
+}
+
+func TestOperatorTraceShowsMessageAndAttemptHistoryWithoutSecrets_AC2(t *testing.T) {
+	fixture, destination := producerFixtureCapacity(t, 5)
+	identity := createProducer(t, fixture, fmt.Sprintf("trace_%d", time.Now().UnixNano()))
+	grantProducer(t, fixture, identity.ID, destination.ID)
+	request := fmt.Sprintf(`{"destination_id":%q,"text":"sensitive payload"}`, destination.ID)
+	status, body := fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, "trace-receipt-001")
+	if status != http.StatusAccepted {
+		t.Fatalf("submission: %d %s", status, body)
+	}
+	var receipt producer.Receipt
+	if err := json.Unmarshal([]byte(body), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	worker := dispatch.New(dispatchdb.New(fixture.pool), receiptGateway{}, 30*time.Second, 1, dispatch.Policy{MaxSendAttempts: 5})
+	if count, err := worker.RunOnce(context.Background()); err != nil || count != 1 {
+		t.Fatalf("delivery: %d %v", count, err)
+	}
+	path := "/v1/operator/notifications/" + receipt.ID
+	if status, _ := fixture.request(t, http.MethodGet, path, "", false); status != http.StatusUnauthorized {
+		t.Fatalf("unauthorized trace read: %d", status)
+	}
+	status, body = fixture.request(t, http.MethodGet, path, "", true)
+	if status != http.StatusOK || strings.Contains(body, "sensitive payload") || strings.Contains(body, identity.APIKey) || strings.Contains(body, "token_ciphertext") {
+		t.Fatalf("unsafe operator trace: %d %s", status, body)
+	}
+	var trace producer.NotificationTrace
+	if err := json.Unmarshal([]byte(body), &trace); err != nil || trace.ID != receipt.ID || trace.ProducerID != identity.ID || trace.DestinationID != destination.ID || trace.Status != "delivered" || trace.TelegramMessageID == nil || *trace.TelegramMessageID != 42 || trace.SendAttempts != 1 || trace.CompletedAt == nil {
+		t.Fatalf("incomplete operator trace: %+v %v", trace, err)
+	}
+	var started, delivered bool
+	for _, event := range trace.Events {
+		if event.Action == "dispatch_started" && event.SendAttemptNumber != nil && *event.SendAttemptNumber == 1 {
+			started = true
+		}
+		if event.Action == "delivered" && event.TelegramMessageID != nil && *event.TelegramMessageID == 42 {
+			delivered = true
+		}
+	}
+	if !started || !delivered {
+		t.Fatalf("send attempt evidence missing: %+v", trace.Events)
+	}
+	if status, _ := fixture.request(t, http.MethodGet, "/v1/operator/notifications/invalid", "", true); status != http.StatusBadRequest {
+		t.Fatalf("invalid trace ID: %d", status)
+	}
+	if status, _ := fixture.request(t, http.MethodGet, "/v1/operator/notifications/00000000-0000-0000-0000-000000000000", "", true); status != http.StatusNotFound {
+		t.Fatalf("missing trace: %d", status)
+	}
+}
+
+func TestRetentionBoundsReceiptAndIdempotencyLifetime_AC3(t *testing.T) {
+	fixture, destination := producerFixtureCapacity(t, 5)
+	identity := createProducer(t, fixture, fmt.Sprintf("expiry_%d", time.Now().UnixNano()))
+	grantProducer(t, fixture, identity.ID, destination.ID)
+	request := fmt.Sprintf(`{"destination_id":%q,"text":"private text"}`, destination.ID)
+	const replayID = "retention-receipt-001"
+	status, body := fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, replayID)
+	if status != http.StatusAccepted {
+		t.Fatalf("submission: %d %s", status, body)
+	}
+	var original producer.Receipt
+	if err := json.Unmarshal([]byte(body), &original); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := fixture.pool.Exec(ctx, `UPDATE notification_outbox SET status='delivered',completed_at=now()-interval '31 days',telegram_message_id=42 WHERE id=$1`, original.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retention.New(fixture.pool).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var text *string
+	if err := fixture.pool.QueryRow(ctx, `SELECT text FROM notification_outbox WHERE id=$1`, original.ID).Scan(&text); err != nil || text != nil {
+		t.Fatalf("expired text retained: %v %v", text, err)
+	}
+	status, body = fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, replayID)
+	var replay producer.Receipt
+	if err := json.Unmarshal([]byte(body), &replay); status != http.StatusAccepted || err != nil || replay.ID != original.ID {
+		t.Fatalf("replay before metadata expiry changed identity: %d %+v %v", status, replay, err)
+	}
+	if _, err := fixture.pool.Exec(ctx, `UPDATE notification_outbox SET completed_at=now()-interval '91 days' WHERE id=$1`, original.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retention.New(fixture.pool).Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := fixture.requestWithKey(t, http.MethodGet, "/v1/producer/notifications/"+original.ID, "", identity.APIKey); status != http.StatusNotFound {
+		t.Fatalf("expired receipt still visible: %d", status)
+	}
+	status, body = fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, replayID)
+	var fresh producer.Receipt
+	if err := json.Unmarshal([]byte(body), &fresh); status != http.StatusAccepted || err != nil || fresh.ID == original.ID || fresh.Status != "accepted" {
+		t.Fatalf("expired idempotency identity persisted: %d %+v %v", status, fresh, err)
 	}
 }
 

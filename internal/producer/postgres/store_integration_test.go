@@ -73,6 +73,29 @@ func testSubmission(destinationID string) producer.Submission {
 	return producer.Submission{KeyHash: [32]byte{1}, DestinationID: destinationID, Text: "hello", IdempotencyKey: "fixture-001", PayloadHash: [32]byte{2}, Capacity: 10000}
 }
 
+func TestRetentionPolicyWriteRollsBackOnAuditFailure(t *testing.T) {
+	store, pool, identity, _, _ := fixture(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `DROP TABLE notification_audit`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetRetention(ctx, identity.ID, 7, 30, "operator:test"); err == nil {
+		t.Fatal("retention change committed without audit")
+	}
+	var textDays, metadataDays int
+	if err := pool.QueryRow(ctx, `SELECT text_retention_days,metadata_retention_days FROM notification_producers WHERE id=$1`, identity.ID).Scan(&textDays, &metadataDays); err != nil || textDays != 30 || metadataDays != 90 {
+		t.Fatalf("unaudited policy persisted: %d %d %v", textDays, metadataDays, err)
+	}
+}
+
+func TestRetentionPolicyWriteRejectsClosedPool(t *testing.T) {
+	store, pool, identity, _, _ := fixture(t)
+	pool.Close()
+	if _, err := store.SetRetention(context.Background(), identity.ID, 7, 30, "operator:test"); err == nil {
+		t.Fatal("closed pool accepted policy")
+	}
+}
+
 func TestProducerStoreHandlesMissingAndInvalidResources(t *testing.T) {
 	store, _, identity, destination, grant := fixture(t)
 	ctx := context.Background()

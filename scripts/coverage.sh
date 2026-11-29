@@ -23,5 +23,10 @@ if env -u DATABASE_URL GOCOVERDIR="$coverage_dir/process" "$coverage_dir/worker"
   echo 'worker unexpectedly started without DATABASE_URL' >&2
   exit 1
 fi
+go build -cover -o "$coverage_dir/retention" ./cmd/retention
+if env -u DATABASE_URL GOCOVERDIR="$coverage_dir/process" "$coverage_dir/retention" > "$coverage_dir/retention-startup.log" 2>&1; then
+  echo 'retention unexpectedly started without DATABASE_URL' >&2
+  exit 1
+fi
 go tool covdata textfmt -i="$coverage_dir/process" -o="$coverage_dir/process.out"
 python3 scripts/check_coverage.py "$coverage_dir/unit.out" "$coverage_dir/process.out"

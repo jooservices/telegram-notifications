@@ -27,7 +27,7 @@ type Store interface {
 	Reserve(context.Context, Claim, time.Duration, time.Duration) (bool, error)
 	MarkDispatchStarted(context.Context, Claim) error
 	RetryAfter(context.Context, Claim, time.Duration, int) error
-	Complete(context.Context, Claim, string) error
+	Complete(context.Context, Claim, string, int64) error
 }
 
 type RateLimitError struct{ Delay time.Duration }
@@ -37,7 +37,7 @@ func (e RateLimitError) Error() string { return "telegram rate limited the send"
 // Gateway performs one send attempt. An error may mean Telegram accepted it;
 // the worker therefore records an uncertain result and never retries it here.
 type Gateway interface {
-	Send(context.Context, Claim) error
+	Send(context.Context, Claim) (int64, error)
 }
 
 type Worker struct {
@@ -78,20 +78,22 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 		}
 		attempted++
 		status := "delivered"
-		if err := w.gateway.Send(ctx, claim); err != nil {
+		messageID, sendErr := w.gateway.Send(ctx, claim)
+		if sendErr != nil {
 			var limited RateLimitError
-			if errors.As(err, &limited) {
+			if errors.As(sendErr, &limited) {
 				if err := w.store.RetryAfter(ctx, claim, limited.Delay, w.policy.MaxSendAttempts); err != nil {
 					return attempted, err
 				}
 				continue
 			}
 			status = "uncertain"
-			if errors.Is(err, ErrDefiniteFailure) {
+			if errors.Is(sendErr, ErrDefiniteFailure) {
 				status = "failed"
 			}
+			messageID = 0
 		}
-		if err := w.store.Complete(ctx, claim, status); err != nil {
+		if err := w.store.Complete(ctx, claim, status, messageID); err != nil {
 			return attempted, err
 		}
 	}
