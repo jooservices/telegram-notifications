@@ -51,6 +51,12 @@ func (f *fakeStore) Submit(_ context.Context, request Submission) (Receipt, erro
 func (f *fakeStore) Receipt(context.Context, [32]byte, string) (Receipt, error) {
 	return Receipt{ID: "receipt-id", Status: "accepted"}, nil
 }
+func (f *fakeStore) Trace(context.Context, string) (NotificationTrace, error) {
+	return NotificationTrace{ID: "receipt-id", Status: "accepted"}, nil
+}
+func (f *fakeStore) SetRetention(_ context.Context, id string, textDays, metadataDays int, _ string) (RetentionPolicy, error) {
+	return RetentionPolicy{ProducerID: id, TextDays: textDays, MetadataDays: metadataDays}, nil
+}
 
 type failedReader struct{}
 
@@ -76,6 +82,17 @@ func TestProducerServiceIssuesKeyOnceAndDelegatesSafely(t *testing.T) {
 	}
 	if value, _ := service.Producer(context.Background(), "id"); value.ID == "" {
 		t.Fatal("producer read failed")
+	}
+	if value, _ := service.Trace(context.Background(), "receipt-id"); value.ID != "receipt-id" {
+		t.Fatal("operator trace delegation failed")
+	}
+	for _, policy := range []struct{ text, metadata int }{{0, 90}, {31, 90}, {30, 29}, {30, 91}} {
+		if _, err := service.SetRetention(context.Background(), "id", policy.text, policy.metadata); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid retention accepted: %+v", policy)
+		}
+	}
+	if policy, err := service.SetRetention(context.Background(), "id", 7, 30); err != nil || policy.TextDays != 7 || policy.MetadataDays != 30 {
+		t.Fatalf("retention delegation: %+v %v", policy, err)
 	}
 	if value, _ := service.Disable(context.Background(), "id"); value.Status != "disabled" {
 		t.Fatal("producer disable failed")

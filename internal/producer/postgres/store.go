@@ -42,6 +42,25 @@ func (s *Store) GetProducer(ctx context.Context, id string) (producer.Producer, 
 	return record, classify(err)
 }
 
+func (s *Store) SetRetention(ctx context.Context, id string, textDays, metadataDays int, actor string) (producer.RetentionPolicy, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return producer.RetentionPolicy{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var policy producer.RetentionPolicy
+	err = tx.QueryRow(ctx, `UPDATE notification_producers SET text_retention_days=$2,metadata_retention_days=$3
+		WHERE id=$1 RETURNING id::text,text_retention_days,metadata_retention_days`, id, textDays, metadataDays).
+		Scan(&policy.ProducerID, &policy.TextDays, &policy.MetadataDays)
+	if err != nil {
+		return producer.RetentionPolicy{}, classify(err)
+	}
+	if err := audit(ctx, tx, actor, "producer", id, "retention_updated"); err != nil {
+		return producer.RetentionPolicy{}, err
+	}
+	return policy, tx.Commit(ctx)
+}
+
 func (s *Store) DisableProducer(ctx context.Context, id, actor string) (producer.Producer, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -227,6 +246,21 @@ func (s *Store) Receipt(ctx context.Context, hash [32]byte, id string) (producer
 		return producer.Receipt{}, classify(err)
 	}
 	return receipt, tx.Commit(ctx)
+}
+
+func (s *Store) Trace(ctx context.Context, id string) (producer.NotificationTrace, error) {
+	var trace producer.NotificationTrace
+	err := s.pool.QueryRow(ctx, `SELECT o.id::text,o.producer_id::text,o.destination_id::text,
+		o.status,o.accepted_at,o.completed_at,o.send_attempt_count,o.telegram_message_id,
+		coalesce(o.failure_reason,''),coalesce((SELECT jsonb_agg(jsonb_build_object(
+			'action',a.action,'occurred_at',a.occurred_at,'send_attempt_number',a.send_attempt_number,
+			'telegram_message_id',a.telegram_message_id) ORDER BY a.id)
+			FROM notification_audit a WHERE a.target_type='notification' AND a.target_id=o.id),'[]'::jsonb)
+		FROM notification_outbox o WHERE o.id=$1`, id).
+		Scan(&trace.ID, &trace.ProducerID, &trace.DestinationID, &trace.Status,
+			&trace.AcceptedAt, &trace.CompletedAt, &trace.SendAttempts,
+			&trace.TelegramMessageID, &trace.Reason, &trace.Events)
+	return trace, classify(err)
 }
 
 func audit(ctx context.Context, tx pgx.Tx, actor, targetType, targetID, action string) error {

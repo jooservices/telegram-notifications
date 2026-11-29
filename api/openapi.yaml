@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Telegram notifications API
-  version: 0.5.0
-  description: Health, registry, grants, durable idempotent text submission and delivery-state receipt lookup.
+  version: 0.7.0
+  description: Health, registry, grants, durable text submission, scoped receipts, operator delivery history and retention policy.
 paths:
   /health/live:
     get:
@@ -219,6 +219,27 @@ paths:
                 $ref: '#/components/schemas/Producer'
         default:
           $ref: '#/components/responses/OperatorError'
+  /v1/operator/producers/{id}/retention:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    put:
+      operationId: setProducerRetention
+      summary: Set shorter text and metadata retention for one producer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetentionPolicyInput'
+      responses:
+        '200':
+          description: Durable producer retention policy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetentionPolicy'
+        default:
+          $ref: '#/components/responses/OperatorError'
   /v1/operator/grants:
     post:
       operationId: grantDestination
@@ -271,7 +292,7 @@ paths:
   /v1/operator/audit:
     get:
       operationId: listGrantAudit
-      summary: Read recent producer and grant changes
+      summary: Read recent operator and delivery audit events
       parameters:
         - name: limit
           in: query
@@ -289,6 +310,21 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Audit'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/notifications/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    get:
+      operationId: getNotificationTrace
+      summary: Read safe delivery history and Telegram message evidence
+      responses:
+        '200':
+          description: Receipt metadata and ordered delivery events without text or credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationTrace'
         default:
           $ref: '#/components/responses/OperatorError'
   /v1/producer/notifications:
@@ -440,19 +476,49 @@ components:
           format: int64
         actor:
           type: string
-          description: Fingerprint of the operator credential, without revealing it.
+          description: Operator credential fingerprint or worker identity; never a credential.
         target_type:
           type: string
-          enum: [producer, grant]
+          enum: [producer, grant, bot, destination, notification]
         target_id:
           type: string
           format: uuid
         action:
           type: string
-          enum: [created, disabled, granted, revoked]
+          description: Safe state transition or operator action, including retention_updated.
         occurred_at:
           type: string
           format: date-time
+    RetentionPolicyInput:
+      type: object
+      additionalProperties: false
+      required: [text_days, metadata_days]
+      properties:
+        text_days:
+          type: integer
+          minimum: 1
+          maximum: 30
+        metadata_days:
+          type: integer
+          minimum: 1
+          maximum: 90
+          description: Must be at least text_days.
+    RetentionPolicy:
+      type: object
+      additionalProperties: false
+      required: [producer_id, text_days, metadata_days]
+      properties:
+        producer_id:
+          type: string
+          format: uuid
+        text_days:
+          type: integer
+          minimum: 1
+          maximum: 30
+        metadata_days:
+          type: integer
+          minimum: 1
+          maximum: 90
     NotificationInput:
       type: object
       additionalProperties: false
@@ -484,6 +550,58 @@ components:
           type: string
           enum: [delivery_rejected, rate_limit_exhausted]
           description: Safe terminal failure reason; omitted for non-failed receipts.
+    DeliveryEvent:
+      type: object
+      additionalProperties: false
+      required: [action, occurred_at]
+      properties:
+        action:
+          type: string
+        occurred_at:
+          type: string
+          format: date-time
+        send_attempt_number:
+          type: integer
+          minimum: 0
+        telegram_message_id:
+          type: integer
+          format: int64
+    NotificationTrace:
+      type: object
+      additionalProperties: false
+      required: [id, producer_id, destination_id, status, accepted_at, send_attempts, events]
+      properties:
+        id:
+          type: string
+          format: uuid
+        producer_id:
+          type: string
+          format: uuid
+        destination_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [accepted, processing, delivered, failed, uncertain]
+        accepted_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+        send_attempts:
+          type: integer
+          minimum: 0
+        telegram_message_id:
+          type: integer
+          format: int64
+        reason:
+          type: string
+          enum: [delivery_rejected, rate_limit_exhausted]
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeliveryEvent'
     BotTokenInput:
       type: object
       additionalProperties: false

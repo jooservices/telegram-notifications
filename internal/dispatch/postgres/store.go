@@ -215,8 +215,9 @@ func (s *Store) RetryAfter(ctx context.Context, claim dispatch.Claim, delay time
 	return tx.Commit(ctx)
 }
 
-func (s *Store) Complete(ctx context.Context, claim dispatch.Claim, status string) error {
-	if status != "delivered" && status != "failed" && status != "uncertain" {
+func (s *Store) Complete(ctx context.Context, claim dispatch.Claim, status string, messageID int64) error {
+	if (status != "delivered" && status != "failed" && status != "uncertain") ||
+		(status == "delivered" && messageID <= 0) || (status != "delivered" && messageID != 0) {
 		return errors.New("invalid delivery result")
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -227,24 +228,30 @@ func (s *Store) Complete(ctx context.Context, claim dispatch.Claim, status strin
 	var id string
 	err = tx.QueryRow(ctx, `UPDATE notification_outbox SET status=$3,completed_at=now(),
 		lease_token=NULL,lease_until=NULL,
-		failure_reason=CASE WHEN $3='failed' THEN 'delivery_rejected' ELSE NULL END
+		failure_reason=CASE WHEN $3='failed' THEN 'delivery_rejected' ELSE NULL END,
+		telegram_message_id=CASE WHEN $3='delivered' THEN $4::bigint ELSE NULL END
 		WHERE id=$1 AND lease_token=$2
 		AND status='processing' AND lease_until>now() AND dispatch_started_at IS NOT NULL
-		RETURNING id::text`, claim.ID, claim.Token, status).Scan(&id)
+		RETURNING id::text`, claim.ID, claim.Token, status, messageID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return dispatch.ErrStaleClaim
 	}
 	if err != nil {
 		return err
 	}
-	if err := audit(ctx, tx, id, status); err != nil {
+	if err := auditWithMessage(ctx, tx, id, status, messageID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
 func audit(ctx context.Context, tx pgx.Tx, id, action string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO notification_audit(actor,target_type,target_id,action)
-		VALUES('worker','notification',$1,$2)`, id, action)
+	return auditWithMessage(ctx, tx, id, action, 0)
+}
+
+func auditWithMessage(ctx context.Context, tx pgx.Tx, id, action string, messageID int64) error {
+	_, err := tx.Exec(ctx, `INSERT INTO notification_audit(actor,target_type,target_id,action,send_attempt_number,telegram_message_id)
+		SELECT 'worker','notification',o.id,$2,o.send_attempt_count,NULLIF($3::bigint,0)
+		FROM notification_outbox o WHERE o.id=$1`, id, action, messageID)
 	return err
 }

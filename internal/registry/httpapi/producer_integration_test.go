@@ -139,3 +139,39 @@ func TestProducerGrantIsolationRevocationAndAudit_AC1_AC2_AC3(t *testing.T) {
 		t.Fatalf("disabled producer submit=%d", status)
 	}
 }
+
+func TestOperatorConfiguresShorterProducerRetention_AC3(t *testing.T) {
+	fixture, _ := producerFixture(t)
+	identity := createProducer(t, fixture, fmt.Sprintf("retention_%d", time.Now().UnixNano()))
+	path := "/v1/operator/producers/" + identity.ID + "/retention"
+	if status, _ := fixture.request(t, http.MethodPut, path, `{"text_days":7,"metadata_days":30}`, false); status != http.StatusUnauthorized {
+		t.Fatalf("unauthorized retention change: %d", status)
+	}
+	for _, body := range []string{`{"text_days":0,"metadata_days":30}`, `{"text_days":31,"metadata_days":90}`, `{"text_days":20,"metadata_days":19}`, `{"text_days":30,"metadata_days":91}`} {
+		if status, _ := fixture.request(t, http.MethodPut, path, body, true); status != http.StatusUnprocessableEntity {
+			t.Fatalf("invalid retention accepted: %s status=%d", body, status)
+		}
+	}
+	if status, _ := fixture.request(t, http.MethodPut, "/v1/operator/producers/invalid/retention", `{"text_days":7,"metadata_days":30}`, true); status != http.StatusBadRequest {
+		t.Fatalf("invalid producer ID accepted: %d", status)
+	}
+	if status, _ := fixture.request(t, http.MethodPut, path, `{`, true); status != http.StatusBadRequest {
+		t.Fatalf("malformed retention JSON accepted: %d", status)
+	}
+	if status, _ := fixture.request(t, http.MethodPut, "/v1/operator/producers/00000000-0000-0000-0000-000000000000/retention", `{"text_days":7,"metadata_days":30}`, true); status != http.StatusNotFound {
+		t.Fatalf("missing producer retention accepted: %d", status)
+	}
+	status, body := fixture.request(t, http.MethodPut, path, `{"text_days":7,"metadata_days":30}`, true)
+	var policy producer.RetentionPolicy
+	if err := json.Unmarshal([]byte(body), &policy); status != http.StatusOK || err != nil || policy.ProducerID != identity.ID || policy.TextDays != 7 || policy.MetadataDays != 30 || strings.Contains(body, identity.APIKey) {
+		t.Fatalf("retention policy: %d %+v %v", status, policy, err)
+	}
+	var storedText, storedMetadata int
+	if err := fixture.pool.QueryRow(context.Background(), `SELECT text_retention_days,metadata_retention_days FROM notification_producers WHERE id=$1`, identity.ID).Scan(&storedText, &storedMetadata); err != nil || storedText != 7 || storedMetadata != 30 {
+		t.Fatalf("retention not durable: %d %d %v", storedText, storedMetadata, err)
+	}
+	var auditCount int
+	if err := fixture.pool.QueryRow(context.Background(), `SELECT count(*) FROM notification_audit WHERE target_type='producer' AND target_id=$1 AND action='retention_updated'`, identity.ID).Scan(&auditCount); err != nil || auditCount != 1 {
+		t.Fatalf("retention change not audited: %d %v", auditCount, err)
+	}
+}

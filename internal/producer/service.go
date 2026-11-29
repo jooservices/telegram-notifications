@@ -32,6 +32,12 @@ type Producer struct {
 	Status string `json:"status"`
 }
 
+type RetentionPolicy struct {
+	ProducerID   string `json:"producer_id"`
+	TextDays     int    `json:"text_days"`
+	MetadataDays int    `json:"metadata_days"`
+}
+
 type IssuedProducer struct {
 	Producer
 	APIKey string `json:"api_key"`
@@ -60,6 +66,27 @@ type Receipt struct {
 	Reason     string    `json:"reason,omitempty"`
 }
 
+// DeliveryEvent contains only safe delivery evidence, never message text or credentials.
+type DeliveryEvent struct {
+	Action            string    `json:"action"`
+	OccurredAt        time.Time `json:"occurred_at"`
+	SendAttemptNumber *int      `json:"send_attempt_number,omitempty"`
+	TelegramMessageID *int64    `json:"telegram_message_id,omitempty"`
+}
+
+type NotificationTrace struct {
+	ID                string          `json:"id"`
+	ProducerID        string          `json:"producer_id"`
+	DestinationID     string          `json:"destination_id"`
+	Status            string          `json:"status"`
+	AcceptedAt        time.Time       `json:"accepted_at"`
+	CompletedAt       *time.Time      `json:"completed_at,omitempty"`
+	SendAttempts      int             `json:"send_attempts"`
+	TelegramMessageID *int64          `json:"telegram_message_id,omitempty"`
+	Reason            string          `json:"reason,omitempty"`
+	Events            []DeliveryEvent `json:"events"`
+}
+
 type Submission struct {
 	KeyHash        [32]byte
 	DestinationID  string
@@ -79,6 +106,8 @@ type Store interface {
 	Audit(context.Context, int) ([]Audit, error)
 	Submit(context.Context, Submission) (Receipt, error)
 	Receipt(context.Context, [32]byte, string) (Receipt, error)
+	Trace(context.Context, string) (NotificationTrace, error)
+	SetRetention(context.Context, string, int, int, string) (RetentionPolicy, error)
 }
 
 type Service struct {
@@ -91,6 +120,17 @@ type Service struct {
 func New(store Store, operatorKey string, capacity int) *Service {
 	fingerprint := sha256.Sum256([]byte(operatorKey))
 	return &Service{store: store, actor: "operator:" + base64.RawURLEncoding.EncodeToString(fingerprint[:8]), random: rand.Reader, capacity: capacity}
+}
+
+func (s *Service) Trace(ctx context.Context, id string) (NotificationTrace, error) {
+	return s.store.Trace(ctx, id)
+}
+
+func (s *Service) SetRetention(ctx context.Context, id string, textDays, metadataDays int) (RetentionPolicy, error) {
+	if textDays < 1 || textDays > 30 || metadataDays < textDays || metadataDays > 90 {
+		return RetentionPolicy{}, ErrInvalid
+	}
+	return s.store.SetRetention(ctx, id, textDays, metadataDays, s.actor)
 }
 
 func (s *Service) Register(ctx context.Context, name string) (IssuedProducer, error) {

@@ -18,6 +18,7 @@ type fakeStore struct {
 	retries     int
 	started     int
 	completed   []string
+	messageIDs  []int64
 }
 
 func (s *fakeStore) Claim(_ context.Context, _ int, _ time.Duration) ([]Claim, error) {
@@ -37,8 +38,9 @@ func (s *fakeStore) RetryAfter(_ context.Context, _ Claim, _ time.Duration, _ in
 	s.retries++
 	return s.retryErr
 }
-func (s *fakeStore) Complete(_ context.Context, _ Claim, status string) error {
+func (s *fakeStore) Complete(_ context.Context, _ Claim, status string, messageID int64) error {
 	s.completed = append(s.completed, status)
+	s.messageIDs = append(s.messageIDs, messageID)
 	return s.completeErr
 }
 
@@ -47,9 +49,12 @@ type fakeGateway struct {
 	sent int
 }
 
-func (g *fakeGateway) Send(_ context.Context, _ Claim) error {
+func (g *fakeGateway) Send(_ context.Context, _ Claim) (int64, error) {
 	g.sent++
-	return g.err
+	if g.err != nil {
+		return 0, g.err
+	}
+	return 42, nil
 }
 
 func TestWorkerBoundsAndResults(t *testing.T) {
@@ -57,7 +62,7 @@ func TestWorkerBoundsAndResults(t *testing.T) {
 	gateway := &fakeGateway{}
 	worker := New(store, gateway, time.Second, 2, Policy{MaxSendAttempts: 5})
 	count, err := worker.RunOnce(context.Background())
-	if err != nil || count != 2 || gateway.sent != 2 || store.started != 2 || len(store.completed) != 2 || store.completed[0] != "delivered" {
+	if err != nil || count != 2 || gateway.sent != 2 || store.started != 2 || len(store.completed) != 2 || store.completed[0] != "delivered" || store.messageIDs[0] != 42 {
 		t.Fatalf("worker did not send bounded batch: %d %v %+v %+v", count, err, store, gateway)
 	}
 	gateway.err = errors.New("response lost")

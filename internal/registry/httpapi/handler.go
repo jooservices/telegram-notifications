@@ -41,10 +41,12 @@ func Register(mux *http.ServeMux, service *registry.Service, producers *producer
 	routes.HandleFunc("POST /v1/operator/producers", h.registerProducer)
 	routes.HandleFunc("GET /v1/operator/producers/{id}", h.getProducer)
 	routes.HandleFunc("POST /v1/operator/producers/{id}/disable", h.disableProducer)
+	routes.HandleFunc("PUT /v1/operator/producers/{id}/retention", h.setProducerRetention)
 	routes.HandleFunc("POST /v1/operator/grants", h.grant)
 	routes.HandleFunc("GET /v1/operator/grants/{id}", h.getGrant)
 	routes.HandleFunc("POST /v1/operator/grants/{id}/revoke", h.revokeGrant)
 	routes.HandleFunc("GET /v1/operator/audit", h.audit)
+	routes.HandleFunc("GET /v1/operator/notifications/{id}", h.traceNotification)
 	mux.Handle("/v1/operator/", h.authenticate(routes))
 	mux.HandleFunc("POST /v1/producer/notifications", h.submitNotification)
 	mux.HandleFunc("GET /v1/producer/notifications/{id}", h.getNotificationReceipt)
@@ -76,6 +78,22 @@ func (h *handler) disableProducer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	value, err := h.producers.Disable(r.Context(), id)
+	respond(w, http.StatusOK, value, err)
+}
+
+func (h *handler) setProducerRetention(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validID(w, id) {
+		return
+	}
+	var input struct {
+		TextDays     int `json:"text_days"`
+		MetadataDays int `json:"metadata_days"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	value, err := h.producers.SetRetention(r.Context(), id, input.TextDays, input.MetadataDays)
 	respond(w, http.StatusOK, value, err)
 }
 
@@ -142,6 +160,15 @@ func (h *handler) getNotificationReceipt(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	value, err := h.producers.Receipt(r.Context(), producerKey(r), id)
+	respond(w, http.StatusOK, value, err)
+}
+
+func (h *handler) traceNotification(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validID(w, id) {
+		return
+	}
+	value, err := h.producers.Trace(r.Context(), id)
 	respond(w, http.StatusOK, value, err)
 }
 

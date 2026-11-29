@@ -93,7 +93,7 @@ func TestClaimRecoversUnsentWorkAfterRestart_AC1(t *testing.T) {
 	if err := restarted.MarkDispatchStarted(ctx, second[0]); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.Complete(ctx, second[0], "delivered"); err != nil {
+	if err := restarted.Complete(ctx, second[0], "delivered", 42); err != nil {
 		t.Fatal(err)
 	}
 	var status string
@@ -154,16 +154,16 @@ func TestStaleClaimCannotOverwriteNewerState_AC3(t *testing.T) {
 	if err := store.MarkDispatchStarted(ctx, first[0]); !errors.Is(err, dispatch.ErrStaleClaim) {
 		t.Fatalf("stale start accepted: %v", err)
 	}
-	if err := store.Complete(ctx, first[0], "delivered"); !errors.Is(err, dispatch.ErrStaleClaim) {
+	if err := store.Complete(ctx, first[0], "delivered", 42); !errors.Is(err, dispatch.ErrStaleClaim) {
 		t.Fatalf("stale completion accepted: %v", err)
 	}
 	if err := store.MarkDispatchStarted(ctx, second[0]); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Complete(ctx, second[0], "delivered"); err != nil {
+	if err := store.Complete(ctx, second[0], "delivered", 42); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Complete(ctx, second[0], "failed"); !errors.Is(err, dispatch.ErrStaleClaim) {
+	if err := store.Complete(ctx, second[0], "failed", 0); !errors.Is(err, dispatch.ErrStaleClaim) {
 		t.Fatalf("terminal result overwritten: %v", err)
 	}
 	var status string
@@ -193,7 +193,7 @@ func TestExpiredDispatchedClaimBecomesUncertain(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "uncertain" {
 		t.Fatalf("uncertain state missing: %s %v", status, err)
 	}
-	if err := store.Complete(ctx, first[0], "delivered"); !errors.Is(err, dispatch.ErrStaleClaim) {
+	if err := store.Complete(ctx, first[0], "delivered", 42); !errors.Is(err, dispatch.ErrStaleClaim) {
 		t.Fatalf("late result overwrote uncertain state: %v", err)
 	}
 }
@@ -269,7 +269,7 @@ func TestDefiniteFailureIsTerminalAndAudited(t *testing.T) {
 	if err := store.MarkDispatchStarted(ctx, claims[0]); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Complete(ctx, claims[0], "failed"); err != nil {
+	if err := store.Complete(ctx, claims[0], "failed", 0); err != nil {
 		t.Fatal(err)
 	}
 	var status string
@@ -309,7 +309,7 @@ func TestClaimAndCompletionRejectInvalidBoundsAndClosedPool(t *testing.T) {
 			t.Fatal("invalid claim bounds accepted")
 		}
 	}
-	if err := store.Complete(ctx, dispatch.Claim{}, "invalid"); err == nil {
+	if err := store.Complete(ctx, dispatch.Claim{}, "invalid", 0); err == nil {
 		t.Fatal("invalid terminal state accepted")
 	}
 	pool.Close()
@@ -319,7 +319,7 @@ func TestClaimAndCompletionRejectInvalidBoundsAndClosedPool(t *testing.T) {
 	if err := store.MarkDispatchStarted(ctx, dispatch.Claim{}); err == nil {
 		t.Fatal("closed pool accepted dispatch start")
 	}
-	if err := store.Complete(ctx, dispatch.Claim{}, "failed"); err == nil {
+	if err := store.Complete(ctx, dispatch.Claim{}, "failed", 0); err == nil {
 		t.Fatal("closed pool accepted completion")
 	}
 }
@@ -413,7 +413,7 @@ func TestDispatchWritesRollBackWhenOutboxOrAuditUnavailable(t *testing.T) {
 		if err := store.MarkDispatchStarted(context.Background(), claims[0]); err == nil {
 			t.Fatal("start accepted missing outbox")
 		}
-		if err := store.Complete(context.Background(), claims[0], "failed"); err == nil {
+		if err := store.Complete(context.Background(), claims[0], "failed", 0); err == nil {
 			t.Fatal("completion accepted missing outbox")
 		}
 	})
@@ -446,7 +446,7 @@ func TestDispatchWritesRollBackWhenOutboxOrAuditUnavailable(t *testing.T) {
 		if _, err := pool.Exec(context.Background(), `DROP TABLE notification_audit`); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.Complete(context.Background(), claims[0], "failed"); err == nil {
+		if err := store.Complete(context.Background(), claims[0], "failed", 0); err == nil {
 			t.Fatal("completion committed without audit")
 		}
 		var status string

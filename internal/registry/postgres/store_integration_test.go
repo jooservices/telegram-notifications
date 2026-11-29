@@ -99,8 +99,15 @@ func TestOutboxMigrationPreservesExistingReceipt(t *testing.T) {
 		DROP COLUMN payload_hash, DROP COLUMN lease_token, DROP COLUMN lease_until,
 		DROP COLUMN dispatch_started_at, DROP COLUMN attempt_count, DROP COLUMN send_attempt_count,
 		DROP COLUMN next_attempt_at, DROP COLUMN failure_reason, DROP COLUMN completed_at,
+		DROP COLUMN telegram_message_id,
+		DROP CONSTRAINT notification_outbox_text_check,
 		DROP CONSTRAINT notification_outbox_status_check,
 		ADD CONSTRAINT notification_outbox_status_check CHECK(status IN ('accepted'))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE notification_outbox ALTER COLUMN text SET NOT NULL;
+		ALTER TABLE notification_audit DROP COLUMN send_attempt_number,DROP COLUMN telegram_message_id;
+		ALTER TABLE notification_producers DROP COLUMN text_retention_days,DROP COLUMN metadata_retention_days`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `DROP TABLE notification_rate_limits`); err != nil {
@@ -111,22 +118,29 @@ func TestOutboxMigrationPreservesExistingReceipt(t *testing.T) {
 	}
 	var text string
 	var idempotencyKey, payloadHash *string
-	var attempts, sendAttempts, rateLimitTable int
+	var attempts, sendAttempts, rateLimitTable, textDays, metadataDays int
+	var telegramMessageID *int64
 	var nextAttempt time.Time
 	if err := pool.QueryRow(ctx, `SELECT text, idempotency_key, encode(payload_hash, 'hex'), attempt_count,
-		send_attempt_count,next_attempt_at
+		send_attempt_count,next_attempt_at,telegram_message_id
 		FROM notification_outbox WHERE id = $1`, receiptID).
-		Scan(&text, &idempotencyKey, &payloadHash, &attempts, &sendAttempts, &nextAttempt); err != nil {
+		Scan(&text, &idempotencyKey, &payloadHash, &attempts, &sendAttempts, &nextAttempt, &telegramMessageID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT text_retention_days,metadata_retention_days FROM notification_producers WHERE id=$1`, producerID).Scan(&textDays, &metadataDays); err != nil {
 		t.Fatal(err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename='notification_rate_limits'`).Scan(&rateLimitTable); err != nil {
 		t.Fatal(err)
 	}
-	if text != "existing" || idempotencyKey != nil || payloadHash != nil || attempts != 0 || sendAttempts != 0 || nextAttempt.IsZero() || rateLimitTable != 1 {
+	if text != "existing" || idempotencyKey != nil || payloadHash != nil || attempts != 0 || sendAttempts != 0 || nextAttempt.IsZero() || telegramMessageID != nil || rateLimitTable != 1 || textDays != 30 || metadataDays != 90 {
 		t.Fatalf("legacy receipt changed: text=%q key=%v hash=%v attempts=%d", text, idempotencyKey, payloadHash, attempts)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET status='processing' WHERE id=$1`, receiptID); err != nil {
 		t.Fatal("upgraded status constraint:", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET status='delivered',text=NULL WHERE id=$1`, receiptID); err != nil {
+		t.Fatal("upgraded text retention constraint:", err)
 	}
 }
 

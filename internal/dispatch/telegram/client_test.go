@@ -36,8 +36,8 @@ func TestSendUsesRegisteredCredentialAndRequiresMessageReceipt(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":42}}`))
 	}))
 	defer server.Close()
-	if err := New(server.URL, box).Send(context.Background(), claim); err != nil {
-		t.Fatal(err)
+	if messageID, err := New(server.URL, box).Send(context.Background(), claim); err != nil || messageID != 42 {
+		t.Fatalf("message receipt: id=%d err=%v", messageID, err)
 	}
 	for _, response := range []struct {
 		code int
@@ -53,8 +53,8 @@ func TestSendUsesRegisteredCredentialAndRequiresMessageReceipt(t *testing.T) {
 			w.WriteHeader(response.code)
 			_, _ = w.Write([]byte(response.body))
 		}))
-		err := New(failure.URL, box).Send(context.Background(), claim)
-		if err == nil {
+		messageID, err := New(failure.URL, box).Send(context.Background(), claim)
+		if err == nil || messageID != 0 {
 			t.Fatal("unproven Telegram success accepted")
 		}
 		if definite := response.body == `{"ok":false}` && response.code != http.StatusTooManyRequests; errors.Is(err, dispatch.ErrDefiniteFailure) != definite {
@@ -87,9 +87,9 @@ func TestSendUsesTelegramRetryAfter(t *testing.T) {
 			_, _ = w.Write([]byte(tc.body))
 		}))
 		var limited dispatch.RateLimitError
-		err := New(server.URL, box).Send(context.Background(), claim)
+		messageID, err := New(server.URL, box).Send(context.Background(), claim)
 		server.Close()
-		if !errors.As(err, &limited) || limited.Delay != tc.want {
+		if messageID != 0 || !errors.As(err, &limited) || limited.Delay != tc.want {
 			t.Fatalf("429 delay = %v, want %v", err, tc.want)
 		}
 	}
@@ -99,16 +99,16 @@ func TestSendPreservesUnknownOutcomesAndSealedToken(t *testing.T) {
 	box := registry.NewAESBox([32]byte{1})
 	claim := testClaim(t, box)
 	claim.BotSecret = []byte("invalid ciphertext")
-	if err := New("https://api.telegram.org", box).Send(context.Background(), claim); !errors.Is(err, dispatch.ErrDefiniteFailure) || strings.Contains(err.Error(), "token") {
+	if _, err := New("https://api.telegram.org", box).Send(context.Background(), claim); !errors.Is(err, dispatch.ErrDefiniteFailure) || strings.Contains(err.Error(), "token") {
 		t.Fatalf("credential failure leaked secret: %v", err)
 	}
 	claim = testClaim(t, box)
-	if err := New("://invalid", box).Send(context.Background(), claim); err == nil {
+	if _, err := New("://invalid", box).Send(context.Background(), claim); err == nil {
 		t.Fatal("invalid endpoint accepted")
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 	server.Close()
-	if err := New(server.URL, box).Send(context.Background(), claim); err == nil {
+	if _, err := New(server.URL, box).Send(context.Background(), claim); err == nil {
 		t.Fatal("network failure marked delivered")
 	}
 }

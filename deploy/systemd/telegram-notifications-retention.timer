@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Telegram notifications retention cleanup daily
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+Unit=telegram-notifications-retention.service
+
+[Install]
+WantedBy=timers.target
