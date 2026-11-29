@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"errors"
 
@@ -145,7 +146,67 @@ func (s *Store) Audit(ctx context.Context, limit int) ([]producer.Audit, error) 
 	return records, rows.Err()
 }
 
-func (s *Store) Submit(ctx context.Context, hash [32]byte, destinationID, message string) (producer.Receipt, error) {
+func (s *Store) Submit(ctx context.Context, request producer.Submission) (producer.Receipt, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return producer.Receipt{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var producerID string
+	err = tx.QueryRow(ctx, `SELECT id::text FROM notification_producers WHERE key_hash=$1 AND status='active' FOR SHARE`, request.KeyHash[:]).Scan(&producerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return producer.Receipt{}, producer.ErrUnauthenticated
+	}
+	if err != nil {
+		return producer.Receipt{}, err
+	}
+	// One transaction-scoped lock serializes idempotency lookup and capacity admission.
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1246642004,8)`); err != nil {
+		return producer.Receipt{}, err
+	}
+	var existing producer.Receipt
+	var storedHash []byte
+	err = tx.QueryRow(ctx, `SELECT id::text,status,accepted_at,payload_hash FROM notification_outbox
+		WHERE producer_id=$1 AND idempotency_key=$2`, producerID, request.IdempotencyKey).
+		Scan(&existing.ID, &existing.Status, &existing.AcceptedAt, &storedHash)
+	if err == nil {
+		if !bytes.Equal(storedHash, request.PayloadHash[:]) {
+			return producer.Receipt{}, producer.ErrIdempotency
+		}
+		return existing, tx.Commit(ctx)
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return producer.Receipt{}, err
+	}
+	var allowed bool
+	err = tx.QueryRow(ctx, `SELECT true FROM notification_grants g
+		JOIN telegram_destinations d ON d.id=g.destination_id
+		JOIN telegram_bots b ON b.id=d.bot_id
+		WHERE g.producer_id=$1 AND g.destination_id=$2 AND g.status='active'
+		AND d.status='active' AND b.status='active' FOR SHARE OF g,d,b`, producerID, request.DestinationID).Scan(&allowed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return producer.Receipt{}, producer.ErrForbidden
+	}
+	if err != nil {
+		return producer.Receipt{}, err
+	}
+	var pending int
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM notification_outbox WHERE status='accepted'`).Scan(&pending); err != nil {
+		return producer.Receipt{}, err
+	}
+	if pending >= request.Capacity {
+		return producer.Receipt{}, producer.ErrCapacity
+	}
+	var receipt producer.Receipt
+	err = tx.QueryRow(ctx, `INSERT INTO notification_outbox(producer_id,destination_id,text,idempotency_key,payload_hash)
+		VALUES($1,$2,$3,$4,$5) RETURNING id::text,status,accepted_at`, producerID, request.DestinationID, request.Text, request.IdempotencyKey, request.PayloadHash[:]).Scan(&receipt.ID, &receipt.Status, &receipt.AcceptedAt)
+	if err != nil {
+		return producer.Receipt{}, err
+	}
+	return receipt, tx.Commit(ctx)
+}
+
+func (s *Store) Receipt(ctx context.Context, hash [32]byte, id string) (producer.Receipt, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return producer.Receipt{}, err
@@ -159,23 +220,11 @@ func (s *Store) Submit(ctx context.Context, hash [32]byte, destinationID, messag
 	if err != nil {
 		return producer.Receipt{}, err
 	}
-	var allowed bool
-	err = tx.QueryRow(ctx, `SELECT true FROM notification_grants g
-		JOIN telegram_destinations d ON d.id=g.destination_id
-		JOIN telegram_bots b ON b.id=d.bot_id
-		WHERE g.producer_id=$1 AND g.destination_id=$2 AND g.status='active'
-		AND d.status='active' AND b.status='active' FOR SHARE OF g,d,b`, producerID, destinationID).Scan(&allowed)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return producer.Receipt{}, producer.ErrForbidden
-	}
-	if err != nil {
-		return producer.Receipt{}, err
-	}
 	var receipt producer.Receipt
-	err = tx.QueryRow(ctx, `INSERT INTO notification_outbox(producer_id,destination_id,text)
-		VALUES($1,$2,$3) RETURNING id::text,status`, producerID, destinationID, message).Scan(&receipt.ID, &receipt.Status)
+	err = tx.QueryRow(ctx, `SELECT id::text,status,accepted_at FROM notification_outbox WHERE id=$1 AND producer_id=$2`, id, producerID).
+		Scan(&receipt.ID, &receipt.Status, &receipt.AcceptedAt)
 	if err != nil {
-		return producer.Receipt{}, err
+		return producer.Receipt{}, classify(err)
 	}
 	return receipt, tx.Commit(ctx)
 }

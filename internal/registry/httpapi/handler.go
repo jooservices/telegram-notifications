@@ -47,6 +47,7 @@ func Register(mux *http.ServeMux, service *registry.Service, producers *producer
 	routes.HandleFunc("GET /v1/operator/audit", h.audit)
 	mux.Handle("/v1/operator/", h.authenticate(routes))
 	mux.HandleFunc("POST /v1/producer/notifications", h.submitNotification)
+	mux.HandleFunc("GET /v1/producer/notifications/{id}", h.getNotificationReceipt)
 }
 
 func (h *handler) registerProducer(w http.ResponseWriter, r *http.Request) {
@@ -130,12 +131,26 @@ func (h *handler) submitNotification(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &input) || !validID(w, input.DestinationID) {
 		return
 	}
-	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-		key = ""
-	}
-	value, err := h.producers.Submit(r.Context(), key, input.DestinationID, input.Text)
+	key := producerKey(r)
+	value, err := h.producers.Submit(r.Context(), key, input.DestinationID, input.Text, r.Header.Get("Idempotency-Key"))
 	respond(w, http.StatusAccepted, value, err)
+}
+
+func (h *handler) getNotificationReceipt(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validID(w, id) {
+		return
+	}
+	value, err := h.producers.Receipt(r.Context(), producerKey(r), id)
+	respond(w, http.StatusOK, value, err)
+}
+
+func producerKey(r *http.Request) string {
+	value := r.Header.Get("Authorization")
+	if !strings.HasPrefix(value, "Bearer ") {
+		return ""
+	}
+	return strings.TrimPrefix(value, "Bearer ")
 }
 
 func (h *handler) authenticate(next http.Handler) http.Handler {
@@ -286,6 +301,11 @@ func respondFailure(w http.ResponseWriter, err error) {
 		respondError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, producer.ErrDuplicate):
 		respondError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, producer.ErrIdempotency):
+		respondError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, producer.ErrCapacity):
+		w.Header().Set("Retry-After", "5")
+		respondError(w, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, registry.ErrInvalidBot), errors.Is(err, registry.ErrInvalidDestination):
 		respondError(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, registry.ErrNotFound):

@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Telegram notifications API
-  version: 0.3.0
-  description: Health, registry, producer grants, and initial durable text submission contract. Idempotency and receipt lookup follow in the next increment.
+  version: 0.4.0
+  description: Health, registry, grants, durable idempotent text submission and receipt lookup. Telegram delivery follows in later increments.
 paths:
   /health/live:
     get:
@@ -294,10 +294,17 @@ paths:
   /v1/producer/notifications:
     post:
       operationId: submitNotification
-      summary: Persist a text notification only when the producer has a current grant
-      description: Initial acceptance contract. No Telegram delivery or idempotency guarantee is provided in this increment.
+      summary: Persist a text notification with producer-scoped idempotency
+      description: A repeat of the same key and payload returns the original receipt. A changed payload with that key returns 409. Accepted is not delivered.
       security:
         - producerBearer: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._:-]{8,128}$'
       requestBody:
         required: true
         content:
@@ -307,6 +314,23 @@ paths:
       responses:
         '202':
           description: Persisted outbox receipt; accepted does not mean delivered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedReceipt'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/producer/notifications/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    get:
+      operationId: getNotificationReceipt
+      summary: Read an accepted notification receipt scoped to its producer
+      security:
+        - producerBearer: []
+      responses:
+        '200':
+          description: Durable receipt. Status is accepted until a later delivery increment changes it.
           content:
             application/json:
               schema:
@@ -444,13 +468,16 @@ components:
     AcceptedReceipt:
       type: object
       additionalProperties: false
-      required: [id, status]
+      required: [id, status, accepted_at]
       properties:
         id:
           type: string
           format: uuid
         status:
           const: accepted
+        accepted_at:
+          type: string
+          format: date-time
     BotTokenInput:
       type: object
       additionalProperties: false

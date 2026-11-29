@@ -19,9 +19,12 @@ var (
 	ErrDuplicate       = errors.New("producer resource already exists")
 	ErrUnauthenticated = errors.New("producer authorization required")
 	ErrForbidden       = errors.New("producer is not granted this destination")
+	ErrIdempotency     = errors.New("idempotency key already used for another payload")
+	ErrCapacity        = errors.New("notification queue is at capacity")
 )
 
 var producerName = regexp.MustCompile(`^[a-z][a-z0-9_-]{2,63}$`)
+var idempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,128}$`)
 
 type Producer struct {
 	ID     string `json:"id"`
@@ -51,8 +54,18 @@ type Audit struct {
 }
 
 type Receipt struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
+	ID         string    `json:"id"`
+	Status     string    `json:"status"`
+	AcceptedAt time.Time `json:"accepted_at"`
+}
+
+type Submission struct {
+	KeyHash        [32]byte
+	DestinationID  string
+	Text           string
+	IdempotencyKey string
+	PayloadHash    [32]byte
+	Capacity       int
 }
 
 type Store interface {
@@ -63,18 +76,20 @@ type Store interface {
 	GetGrant(context.Context, string) (Grant, error)
 	Revoke(context.Context, string, string) (Grant, error)
 	Audit(context.Context, int) ([]Audit, error)
-	Submit(context.Context, [32]byte, string, string) (Receipt, error)
+	Submit(context.Context, Submission) (Receipt, error)
+	Receipt(context.Context, [32]byte, string) (Receipt, error)
 }
 
 type Service struct {
-	store  Store
-	actor  string
-	random io.Reader
+	store    Store
+	actor    string
+	random   io.Reader
+	capacity int
 }
 
-func New(store Store, operatorKey string) *Service {
+func New(store Store, operatorKey string, capacity int) *Service {
 	fingerprint := sha256.Sum256([]byte(operatorKey))
-	return &Service{store: store, actor: "operator:" + base64.RawURLEncoding.EncodeToString(fingerprint[:8]), random: rand.Reader}
+	return &Service{store: store, actor: "operator:" + base64.RawURLEncoding.EncodeToString(fingerprint[:8]), random: rand.Reader, capacity: capacity}
 }
 
 func (s *Service) Register(ctx context.Context, name string) (IssuedProducer, error) {
@@ -120,12 +135,22 @@ func (s *Service) Audit(ctx context.Context, limit int) ([]Audit, error) {
 	return s.store.Audit(ctx, limit)
 }
 
-func (s *Service) Submit(ctx context.Context, key, destinationID, message string) (Receipt, error) {
+func (s *Service) Submit(ctx context.Context, key, destinationID, message, idempotencyKey string) (Receipt, error) {
 	if key == "" {
 		return Receipt{}, ErrUnauthenticated
 	}
-	if utf8.RuneCountInString(message) < 1 || utf8.RuneCountInString(message) > 4096 || strings.TrimSpace(message) == "" {
+	if !idempotencyKeyPattern.MatchString(idempotencyKey) || utf8.RuneCountInString(message) < 1 || utf8.RuneCountInString(message) > 4096 || strings.TrimSpace(message) == "" {
 		return Receipt{}, ErrInvalid
 	}
-	return s.store.Submit(ctx, sha256.Sum256([]byte(key)), destinationID, message)
+	return s.store.Submit(ctx, Submission{
+		KeyHash: sha256.Sum256([]byte(key)), DestinationID: destinationID, Text: message,
+		IdempotencyKey: idempotencyKey, PayloadHash: sha256.Sum256([]byte(strings.ToLower(destinationID) + "\x00" + message)), Capacity: s.capacity,
+	})
+}
+
+func (s *Service) Receipt(ctx context.Context, key, id string) (Receipt, error) {
+	if key == "" {
+		return Receipt{}, ErrUnauthenticated
+	}
+	return s.store.Receipt(ctx, sha256.Sum256([]byte(key)), id)
 }

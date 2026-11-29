@@ -90,6 +90,7 @@ func TestProducerRoutesRejectMalformedRequestsBeforeStore(t *testing.T) {
 		{"GET", "/v1/operator/audit?limit=not-a-number", "", "test-only-operator-key-with-32-characters", 400},
 		{"POST", "/v1/producer/notifications", "{", "producer-key", 400},
 		{"POST", "/v1/producer/notifications", `{"destination_id":"invalid","text":"hello"}`, "producer-key", 400},
+		{"GET", "/v1/producer/notifications/invalid", "", "producer-key", 400},
 	} {
 		request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 		if tc.body != "" {

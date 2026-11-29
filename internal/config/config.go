@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -16,6 +17,7 @@ type Config struct {
 	ReadyTimeout   time.Duration
 	OperatorAPIKey string
 	RegistryKey    [32]byte
+	MaxPending     int
 }
 
 // Load validates the configuration before opening a listener or connection pool.
@@ -51,6 +53,13 @@ func Load() (Config, error) {
 	}
 	var key [32]byte
 	copy(key[:], registryKey)
+	maxPending := 10000
+	if raw := os.Getenv("MAX_PENDING_NOTIFICATIONS"); raw != "" {
+		maxPending, err = strconv.Atoi(raw)
+		if err != nil || maxPending < 1 || maxPending > 1000000 {
+			return Config{}, errors.New("MAX_PENDING_NOTIFICATIONS must be between 1 and 1000000")
+		}
+	}
 	return Config{ListenAddress: address, DatabaseURL: dsn, ReadyTimeout: timeout,
-		OperatorAPIKey: operatorKey, RegistryKey: key}, nil
+		OperatorAPIKey: operatorKey, RegistryKey: key, MaxPending: maxPending}, nil
 }

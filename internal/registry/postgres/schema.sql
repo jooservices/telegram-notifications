@@ -56,8 +56,17 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     destination_id uuid NOT NULL REFERENCES telegram_destinations(id),
     text text NOT NULL CHECK (length(text) BETWEEN 1 AND 4096),
     status text NOT NULL DEFAULT 'accepted' CHECK (status IN ('accepted')),
-    accepted_at timestamptz NOT NULL DEFAULT now()
+    accepted_at timestamptz NOT NULL DEFAULT now(),
+    idempotency_key text,
+    payload_hash bytea
 );
+
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS idempotency_key text;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS payload_hash bytea;
+CREATE UNIQUE INDEX IF NOT EXISTS notification_outbox_idempotency_idx
+    ON notification_outbox (producer_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS notification_outbox_pending_idx
+    ON notification_outbox (status) WHERE status = 'accepted';
 
 CREATE INDEX IF NOT EXISTS notification_outbox_accepted_at_idx ON notification_outbox (accepted_at);
 CREATE INDEX IF NOT EXISTS notification_audit_target_idx ON notification_audit (target_type, target_id, occurred_at DESC);
