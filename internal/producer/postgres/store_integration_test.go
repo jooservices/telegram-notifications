@@ -182,6 +182,74 @@ func TestSubmitReportsAdmissionLockTimeout(t *testing.T) {
 	}
 }
 
+func TestCapacityAdmissionIgnoresSessionRepeatableReadDefault(t *testing.T) {
+	_, pool, _, destination, _ := fixture(t)
+	settings := pool.Config()
+	applicationName := fmt.Sprintf("jootn_isolation_%d", time.Now().UnixNano())
+	settings.ConnConfig.RuntimeParams["application_name"] = applicationName
+	settings.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
+	repeatablePool, err := pgxpool.NewWithConfig(context.Background(), settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(repeatablePool.Close)
+	store := New(repeatablePool)
+	lock, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	if _, err := lock.Exec(context.Background(), `SELECT pg_advisory_lock(1246642004,8)`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = lock.Exec(context.Background(), `SELECT pg_advisory_unlock(1246642004,8)`) }()
+
+	results := make(chan error, 2)
+	for i := range 2 {
+		request := testSubmission(destination.ID)
+		request.Capacity = 1
+		request.IdempotencyKey = fmt.Sprintf("isolation-%d", i)
+		go func() { _, err := store.Submit(context.Background(), request); results <- err }()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var blocked int
+		err := pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_stat_activity
+			WHERE application_name=$1 AND wait_event_type='Lock' AND wait_event='advisory'`, applicationName).Scan(&blocked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if blocked == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("both submissions did not reach admission lock: %d", blocked)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := lock.Exec(context.Background(), `SELECT pg_advisory_unlock(1246642004,8)`); err != nil {
+		t.Fatal(err)
+	}
+	accepted, full := 0, 0
+	for range 2 {
+		switch err := <-results; {
+		case err == nil:
+			accepted++
+		case errors.Is(err, producer.ErrCapacity):
+			full++
+		default:
+			t.Fatalf("unexpected admission result: %v", err)
+		}
+	}
+	var count int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM notification_outbox`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if accepted != 1 || full != 1 || count != 1 {
+		t.Fatalf("capacity exceeded under repeatable read default: accepted=%d full=%d rows=%d", accepted, full, count)
+	}
+}
+
 func TestSubmitRollsBackCapacityQueryAndInsertFailures(t *testing.T) {
 	t.Run("insert constraint", func(t *testing.T) {
 		store, pool, _, destination, _ := fixture(t)

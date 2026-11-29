@@ -147,7 +147,7 @@ func (s *Store) Audit(ctx context.Context, limit int) ([]producer.Audit, error) 
 }
 
 func (s *Store) Submit(ctx context.Context, request producer.Submission) (producer.Receipt, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return producer.Receipt{}, err
 	}
