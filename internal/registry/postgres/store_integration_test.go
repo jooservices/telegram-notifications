@@ -72,6 +72,46 @@ func TestRegistryMigrationUpDownAndReadiness(t *testing.T) {
 	}
 }
 
+func TestSubmissionMigrationPreservesExistingOutbox(t *testing.T) {
+	store, pool := isolatedStore(t)
+	ctx := context.Background()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var botID, destinationID, producerID, receiptID string
+	if err := pool.QueryRow(ctx, `INSERT INTO telegram_bots (telegram_id, username, token_ciphertext, status)
+		VALUES (12345, 'migration_bot', '\x01', 'active') RETURNING id::text`).Scan(&botID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO telegram_destinations (bot_id, chat_id, chat_type, status)
+		VALUES ($1, '12345', 'private', 'active') RETURNING id::text`, botID).Scan(&destinationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO notification_producers (name, key_hash, status)
+		VALUES ('migration', '\x02', 'active') RETURNING id::text`).Scan(&producerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO notification_outbox (producer_id, destination_id, text)
+		VALUES ($1, $2, 'existing') RETURNING id::text`, producerID, destinationID).Scan(&receiptID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE notification_outbox DROP COLUMN idempotency_key, DROP COLUMN payload_hash`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal("upgrade prior schema:", err)
+	}
+	var text string
+	var idempotencyKey, payloadHash *string
+	if err := pool.QueryRow(ctx, `SELECT text, idempotency_key, encode(payload_hash, 'hex') FROM notification_outbox WHERE id = $1`, receiptID).
+		Scan(&text, &idempotencyKey, &payloadHash); err != nil {
+		t.Fatal(err)
+	}
+	if text != "existing" || idempotencyKey != nil || payloadHash != nil {
+		t.Fatalf("legacy receipt changed: text=%q key=%v hash=%v", text, idempotencyKey, payloadHash)
+	}
+}
+
 func TestRegistryStoreRejectsStaleChangesAndDuplicates(t *testing.T) {
 	store, pool := isolatedStore(t)
 	ctx := context.Background()

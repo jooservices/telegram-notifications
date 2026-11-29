@@ -47,7 +47,7 @@ func run(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 	health.Register(mux, store, settings.ReadyTimeout)
-	httpapi.Register(mux, service, producer.New(producerdb.New(pool), settings.OperatorAPIKey), settings.OperatorAPIKey)
+	httpapi.Register(mux, service, producer.New(producerdb.New(pool), settings.OperatorAPIKey, settings.MaxPending), settings.OperatorAPIKey)
 	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,

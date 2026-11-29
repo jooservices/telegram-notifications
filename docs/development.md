@@ -12,6 +12,7 @@ Environment variables:
 | `HTTP_ADDR` | No | Listen address; defaults to `127.0.0.1:8080`. |
 | `READY_TIMEOUT` | No | Per-request dependency timeout; defaults to `2s`, max `10s`. |
 | `JOOTN_TEST_DATABASE_URL` | For integration tests | URL of an isolated test database. |
+| `MAX_PENDING_NOTIFICATIONS` | No | Maximum accepted outbox rows; defaults to 10000, allowed range 1–1000000. |
 | `SMOKE_PORT` | For smoke override | Local HTTP port, default `18080`. |
 
 From a clean checkout, run `go mod download`, configure the three required variables from your local secret store, then run `make migrate`, `make build` and `./bin/telegram-notifications-api`. For a fresh local environment, generate `OPERATOR_API_KEY` with `openssl rand -hex 32` and `REGISTRY_ENCRYPTION_KEY` with `openssl rand -base64 32`; store their outputs securely. The migration is idempotent. The process starts even if PostgreSQL is unavailable; `/health/live` returns 200 while `/health/ready` returns 503. With a reachable, migrated PostgreSQL instance, both return 200. The [OpenAPI contract](../api/openapi.yaml) defines response bodies.
@@ -26,13 +27,15 @@ Registration validates the token with Telegram `getMe`. Destination registration
 
 Registry changes are operator-only. Token rotation does not imply Telegram message delivery or availability.
 
-## Producer access and initial submission
+## Producer access and submission
 
 Use the operator bearer key to `POST /v1/operator/producers` with `{"name":"speedtest"}`. The response includes a generated producer API key **once**; store it in the producer's secret store. `GET /v1/operator/producers/{id}` never returns the key. The database holds only its SHA-256 hash. Names are lowercase, 3–64 characters, and may contain digits, underscores and hyphens after the first letter.
 
 After registering a destination, `POST /v1/operator/grants` with its `destination_id` and the producer's `producer_id`. Read a grant with `GET /v1/operator/grants/{id}`. `POST /v1/operator/grants/{id}/revoke` stops new submissions to that destination immediately. `POST /v1/operator/producers/{id}/disable` stops all new submissions by that producer. Repeating a revoke or disable is safe. Granting the same pair again reactivates its grant and creates a new audit event. `GET /v1/operator/audit?limit=50` returns recent producer and grant changes with a credential fingerprint as actor, target, action, and timestamp; limit is 1–100.
 
-A producer uses `Authorization: Bearer <producer API key>` to `POST /v1/producer/notifications` with `{"destination_id":"<UUID>","text":"Hello"}`. A `202` response contains a durable outbox ID and `accepted` status. It does **not** mean Telegram delivery. Unknown or disabled producers receive `401`; producers without a current grant or with an inactive bot/destination receive `403`; no outbox row is written in either case. Authorization and insertion run in one PostgreSQL transaction with row locks, so revocation or disable cannot leave newly accepted unauthorized work. A grant revocation leaves notifications already accepted in the outbox; canceling accepted work is a separate operation. This increment has no idempotency key, receipt lookup, queue worker, or Telegram sending; those are separate tickets.
+A producer uses `Authorization: Bearer <producer API key>` and a unique `Idempotency-Key` header (8–128 letters, digits, `.`, `_`, `:`, `-`) to `POST /v1/producer/notifications` with `{"destination_id":"<UUID>","text":"Hello"}`. A `202` response contains a durable outbox ID, `accepted` status and `accepted_at`. It does **not** mean Telegram delivery. `GET /v1/producer/notifications/{id}` returns the same receipt to that producer, including after a service restart. Another producer gets `404` for the receipt.
+
+The idempotency key is scoped to its producer. Retrying the same destination and text with the same key returns the original receipt, even when the grant was subsequently revoked. Reusing the key with a different destination or text returns `409`. Unknown or disabled producers receive `401`; producers without a current grant or with an inactive bot/destination receive `403`. Invalid input returns `400` or `422`. When the accepted outbox reaches `MAX_PENDING_NOTIFICATIONS`, a new request returns `503` with `Retry-After: 5`; replay of an accepted request still returns its receipt. Rejected requests create no outbox row. A transaction-scoped PostgreSQL lock serializes idempotency and capacity admission; row locks order grant/bot/destination changes with new acceptance. A grant revocation leaves already accepted notifications in the outbox. This increment has no queue worker or Telegram sending; those are separate tickets.
 
 ## Check health during a dependency outage
 

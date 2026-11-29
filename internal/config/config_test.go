@@ -13,15 +13,29 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://test:test@localhost:5432/testdb?sslmode=disable")
 	t.Setenv("HTTP_ADDR", "")
 	t.Setenv("READY_TIMEOUT", "")
+	t.Setenv("MAX_PENDING_NOTIFICATIONS", "")
 	settings, err := Load()
-	if err != nil || settings.ListenAddress != "127.0.0.1:8080" || settings.ReadyTimeout != 2*time.Second {
+	if err != nil || settings.ListenAddress != "127.0.0.1:8080" || settings.ReadyTimeout != 2*time.Second || settings.MaxPending != 10000 {
 		t.Fatalf("default config = %+v, %v", settings, err)
 	}
 	t.Setenv("HTTP_ADDR", "127.0.0.1:9000")
 	t.Setenv("READY_TIMEOUT", "750ms")
+	t.Setenv("MAX_PENDING_NOTIFICATIONS", "100")
 	settings, err = Load()
-	if err != nil || settings.ListenAddress != "127.0.0.1:9000" || settings.ReadyTimeout != 750*time.Millisecond {
+	if err != nil || settings.ListenAddress != "127.0.0.1:9000" || settings.ReadyTimeout != 750*time.Millisecond || settings.MaxPending != 100 {
 		t.Fatalf("overridden config = %+v, %v", settings, err)
+	}
+}
+
+func TestLoadRejectsInvalidCapacity(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://test:test@localhost:5432/testdb")
+	t.Setenv("OPERATOR_API_KEY", "test-only-operator-key-with-32-characters")
+	t.Setenv("REGISTRY_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
+	for _, raw := range []string{"wrong", "0", "1000001"} {
+		t.Setenv("MAX_PENDING_NOTIFICATIONS", raw)
+		if _, err := Load(); err == nil {
+			t.Fatalf("invalid capacity accepted: %q", raw)
+		}
 	}
 }
 

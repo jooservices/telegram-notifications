@@ -14,6 +14,7 @@ type fakeStore struct {
 	createErr   error
 	submitHash  [32]byte
 	submitErr   error
+	submission  Submission
 }
 
 func (f *fakeStore) CreateProducer(_ context.Context, _ string, hash [32]byte, actor string) (Producer, error) {
@@ -42,9 +43,13 @@ func (f *fakeStore) Revoke(_ context.Context, _, actor string) (Grant, error) {
 func (f *fakeStore) Audit(context.Context, int) ([]Audit, error) {
 	return []Audit{{Action: "granted"}}, nil
 }
-func (f *fakeStore) Submit(_ context.Context, hash [32]byte, _, _ string) (Receipt, error) {
-	f.submitHash = hash
+func (f *fakeStore) Submit(_ context.Context, request Submission) (Receipt, error) {
+	f.submitHash = request.KeyHash
+	f.submission = request
 	return Receipt{Status: "accepted"}, f.submitErr
+}
+func (f *fakeStore) Receipt(context.Context, [32]byte, string) (Receipt, error) {
+	return Receipt{ID: "receipt-id", Status: "accepted"}, nil
 }
 
 type failedReader struct{}
@@ -53,7 +58,7 @@ func (failedReader) Read([]byte) (int, error) { return 0, errors.New("entropy un
 
 func TestProducerServiceIssuesKeyOnceAndDelegatesSafely(t *testing.T) {
 	store := &fakeStore{}
-	service := New(store, "operator-test-key")
+	service := New(store, "operator-test-key", 100)
 	if _, err := service.Register(context.Background(), "A"); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("invalid name: %v", err)
 	}
@@ -90,20 +95,26 @@ func TestProducerServiceIssuesKeyOnceAndDelegatesSafely(t *testing.T) {
 	if value, err := service.Audit(context.Background(), 10); err != nil || len(value) != 1 {
 		t.Fatalf("audit failed: %v", err)
 	}
-	if _, err := service.Submit(context.Background(), "", "dest", "hello"); !errors.Is(err, ErrUnauthenticated) {
+	if _, err := service.Submit(context.Background(), "", "dest", "hello", "request-001"); !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("missing key: %v", err)
 	}
 	for _, message := range []string{"", " ", strings.Repeat("x", 4097)} {
-		if _, err := service.Submit(context.Background(), "key", "dest", message); !errors.Is(err, ErrInvalid) {
+		if _, err := service.Submit(context.Background(), "key", "dest", message, "request-001"); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("invalid text accepted: %v", err)
 		}
 	}
 	store.submitErr = ErrForbidden
-	if _, err := service.Submit(context.Background(), issued.APIKey, "dest", "hello"); !errors.Is(err, ErrForbidden) || store.submitHash != sha256.Sum256([]byte(issued.APIKey)) {
+	if _, err := service.Submit(context.Background(), issued.APIKey, "dest", "hello", "request-001"); !errors.Is(err, ErrForbidden) || store.submitHash != sha256.Sum256([]byte(issued.APIKey)) || store.submission.Capacity != 100 {
 		t.Fatalf("submission guard failed: %v", err)
 	}
 	store.submitErr = nil
-	if _, err := service.Submit(context.Background(), issued.APIKey, "dest", strings.Repeat("🙂", 4096)); err != nil {
+	if _, err := service.Submit(context.Background(), issued.APIKey, "dest", strings.Repeat("🙂", 4096), "request-002"); err != nil {
 		t.Fatalf("valid 4096-character text rejected: %v", err)
+	}
+	if _, err := service.Receipt(context.Background(), "", "receipt-id"); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("missing receipt credential: %v", err)
+	}
+	if receipt, err := service.Receipt(context.Background(), issued.APIKey, "receipt-id"); err != nil || receipt.ID != "receipt-id" {
+		t.Fatalf("receipt lookup failed: %+v %v", receipt, err)
 	}
 }

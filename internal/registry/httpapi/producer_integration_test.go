@@ -16,8 +16,12 @@ import (
 )
 
 func producerFixture(t *testing.T) (registryFixture, registry.Destination) {
+	return producerFixtureCapacity(t, 10000)
+}
+
+func producerFixtureCapacity(t *testing.T, capacity int) (registryFixture, registry.Destination) {
 	t.Helper()
-	fixture := newRegistryFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fixture := newRegistryFixtureCapacity(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/getMe"):
 			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"id":%d,"is_bot":true,"username":"notifier"}}`, time.Now().UnixNano())
@@ -26,7 +30,7 @@ func producerFixture(t *testing.T) (registryFixture, registry.Destination) {
 		case strings.HasSuffix(r.URL.Path, "/getChatMember"):
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"status":"administrator","can_post_messages":true}}`)
 		}
-	}))
+	}), capacity)
 	bot := fixture.createBot(t, "token")
 	status, body := fixture.request(t, http.MethodPost, "/v1/operator/destinations", fmt.Sprintf(`{"bot_id":%q,"chat_id":"-100123"}`, bot.ID), true)
 	if status != http.StatusCreated {

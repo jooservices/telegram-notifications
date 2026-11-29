@@ -69,6 +69,10 @@ func fixture(t *testing.T) (*Store, *pgxpool.Pool, producer.Producer, registry.D
 	return store, pool, identity, destination, grant
 }
 
+func testSubmission(destinationID string) producer.Submission {
+	return producer.Submission{KeyHash: [32]byte{1}, DestinationID: destinationID, Text: "hello", IdempotencyKey: "fixture-001", PayloadHash: [32]byte{2}, Capacity: 10000}
+}
+
 func TestProducerStoreHandlesMissingAndInvalidResources(t *testing.T) {
 	store, _, identity, destination, grant := fixture(t)
 	ctx := context.Background()
@@ -106,7 +110,7 @@ func TestProducerStoreHandlesMissingAndInvalidResources(t *testing.T) {
 	if _, err := store.Revoke(ctx, "bad-id", "actor"); err == nil {
 		t.Fatal("invalid revoke ID accepted")
 	}
-	if _, err := store.Submit(ctx, [32]byte{1}, "bad-id", "hello"); err == nil {
+	if _, err := store.Submit(ctx, testSubmission("bad-id")); err == nil {
 		t.Fatal("invalid submit destination accepted")
 	}
 	if value, err := store.Revoke(ctx, grant.ID, "actor"); err != nil || value.Status != "revoked" {
@@ -132,7 +136,11 @@ func TestProducerStoreClosedPoolErrors(t *testing.T) {
 		func() error { _, err := store.DisableProducer(ctx, identity.ID, "actor"); return err },
 		func() error { _, err := store.Grant(ctx, identity.ID, destination.ID, "actor"); return err },
 		func() error { _, err := store.Revoke(ctx, grant.ID, "actor"); return err },
-		func() error { _, err := store.Submit(ctx, [32]byte{1}, destination.ID, "hello"); return err },
+		func() error { _, err := store.Submit(ctx, testSubmission(destination.ID)); return err },
+		func() error {
+			_, err := store.Receipt(ctx, [32]byte{1}, "00000000-0000-0000-0000-000000000000")
+			return err
+		},
 		func() error { _, err := store.Audit(ctx, 10); return err },
 	}
 	for _, check := range checks {
@@ -140,6 +148,73 @@ func TestProducerStoreClosedPoolErrors(t *testing.T) {
 			t.Fatal("closed PostgreSQL pool accepted operation")
 		}
 	}
+}
+
+func TestReceiptRejectsUnknownProducerAndQueryFailure(t *testing.T) {
+	store, pool, _, _, _ := fixture(t)
+	ctx := context.Background()
+	if _, err := store.Receipt(ctx, [32]byte{99}, "00000000-0000-0000-0000-000000000000"); !errors.Is(err, producer.ErrUnauthenticated) {
+		t.Fatalf("unknown receipt credential: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TABLE notification_producers CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Receipt(ctx, [32]byte{1}, "00000000-0000-0000-0000-000000000000"); err == nil {
+		t.Fatal("receipt read accepted missing producer table")
+	}
+}
+
+func TestSubmitReportsAdmissionLockTimeout(t *testing.T) {
+	store, pool, _, destination, _ := fixture(t)
+	conn, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(context.Background(), `SELECT pg_advisory_lock(1246642004,8)`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(1246642004,8)`) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := store.Submit(ctx, testSubmission(destination.ID)); err == nil {
+		t.Fatal("submission bypassed held admission lock")
+	}
+}
+
+func TestSubmitRollsBackCapacityQueryAndInsertFailures(t *testing.T) {
+	t.Run("insert constraint", func(t *testing.T) {
+		store, pool, _, destination, _ := fixture(t)
+		ctx := context.Background()
+		if _, err := pool.Exec(ctx, `ALTER TABLE notification_outbox ADD CONSTRAINT reject_hello CHECK(text<>'hello')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Submit(ctx, testSubmission(destination.ID)); err == nil {
+			t.Fatal("failed insert accepted")
+		}
+		var count int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM notification_outbox`).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("failed insert persisted: %d %v", count, err)
+		}
+	})
+	t.Run("capacity query", func(t *testing.T) {
+		store, pool, _, destination, _ := fixture(t)
+		ctx := context.Background()
+		if _, err := pool.Exec(ctx, `DROP TABLE notification_outbox`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `CREATE FUNCTION broken_status() RETURNS text LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE EXCEPTION 'test failure'; END $$`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `CREATE VIEW notification_outbox AS SELECT gen_random_uuid() AS id,
+			p.id AS producer_id,'other-key'::text AS idempotency_key,'\x02'::bytea AS payload_hash,
+			broken_status() AS status,now() AS accepted_at FROM notification_producers p`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Submit(ctx, testSubmission(destination.ID)); err == nil {
+			t.Fatal("broken capacity query accepted")
+		}
+	})
 }
 
 func TestProducerStoreRollsBackWhenAuditUnavailable(t *testing.T) {
@@ -177,13 +252,13 @@ func TestProducerStoreHandlesMissingTables(t *testing.T) {
 	if _, err := store.Grant(ctx, identity.ID, destination.ID, "actor"); err == nil {
 		t.Fatal("missing grants table accepted insert")
 	}
-	if _, err := store.Submit(ctx, [32]byte{1}, destination.ID, "hello"); err == nil {
+	if _, err := store.Submit(ctx, testSubmission(destination.ID)); err == nil {
 		t.Fatal("missing grants table accepted submit")
 	}
 	if _, err := pool.Exec(ctx, `DROP TABLE notification_producers CASCADE`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Submit(ctx, [32]byte{1}, destination.ID, "hello"); err == nil {
+	if _, err := store.Submit(ctx, testSubmission(destination.ID)); err == nil {
 		t.Fatal("missing producer table accepted submit")
 	}
 }
@@ -194,7 +269,7 @@ func TestProducerStoreRejectsMissingOutboxAndBadAuditRow(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DROP TABLE notification_outbox`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Submit(ctx, [32]byte{1}, destination.ID, "hello"); err == nil {
+	if _, err := store.Submit(ctx, testSubmission(destination.ID)); err == nil {
 		t.Fatal("missing outbox accepted submit")
 	}
 	if _, err := pool.Exec(ctx, `DROP TABLE notification_audit`); err != nil {
@@ -225,7 +300,7 @@ func TestProducerSubmitWaitsForConcurrentGrantRevocation(t *testing.T) {
 	result := make(chan error, 1)
 	go func() {
 		close(started)
-		_, err := store.Submit(ctx, [32]byte{1}, destination.ID, "hello")
+		_, err := store.Submit(ctx, testSubmission(destination.ID))
 		result <- err
 	}()
 	<-started

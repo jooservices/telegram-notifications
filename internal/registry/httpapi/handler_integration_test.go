@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/telegram-notifications/internal/producer"
 	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
@@ -34,12 +35,32 @@ type registryFixture struct {
 }
 
 func newRegistryFixture(t *testing.T, telegramHandler http.Handler) registryFixture {
+	return newRegistryFixtureCapacity(t, telegramHandler, 10000)
+}
+
+func newRegistryFixtureCapacity(t *testing.T, telegramHandler http.Handler, capacity int) registryFixture {
 	t.Helper()
 	dsn := os.Getenv("JOOTN_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Fatal("JOOTN_TEST_DATABASE_URL is required")
 	}
-	pool, err := pgxpool.New(context.Background(), dsn)
+	admin, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	schema := fmt.Sprintf("jootn_http_%d", time.Now().UnixNano())
+	quoted := pgx.Identifier{schema}.Sanitize()
+	if _, err := admin.Exec(context.Background(), "CREATE SCHEMA "+quoted); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), "DROP SCHEMA "+quoted+" CASCADE") })
+	settings, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(context.Background(), settings)
 	if err != nil {
 		t.Fatal("isolated PostgreSQL pool:", err)
 	}
@@ -55,7 +76,7 @@ func newRegistryFixture(t *testing.T, telegramHandler http.Handler) registryFixt
 	box := registry.NewAESBox(encryptionKey)
 	mux := http.NewServeMux()
 	key := "test-only-operator-key-with-32-characters"
-	Register(mux, registry.New(store, telegram.New(telegramServer.URL), box), producer.New(producerdb.New(pool), key), key)
+	Register(mux, registry.New(store, telegram.New(telegramServer.URL), box), producer.New(producerdb.New(pool), key, capacity), key)
 	api := httptest.NewServer(mux)
 	t.Cleanup(api.Close)
 	return registryFixture{server: telegramServer, pool: pool, api: api, key: key, userID: time.Now().UnixNano()}
@@ -71,6 +92,10 @@ func (f registryFixture) request(t *testing.T, method, path, body string, author
 }
 
 func (f registryFixture) requestWithKey(t *testing.T, method, path, body, key string) (int, string) {
+	return f.requestWithIdempotency(t, method, path, body, key, fmt.Sprintf("fixture-%d", time.Now().UnixNano()))
+}
+
+func (f registryFixture) requestWithIdempotency(t *testing.T, method, path, body, key, idempotencyKey string) (int, string) {
 	t.Helper()
 	request, err := http.NewRequest(method, f.api.URL+path, strings.NewReader(body))
 	if err != nil {
@@ -81,6 +106,9 @@ func (f registryFixture) requestWithKey(t *testing.T, method, path, body, key st
 	}
 	if key != "" {
 		request.Header.Set("Authorization", "Bearer "+key)
+	}
+	if method == http.MethodPost && path == "/v1/producer/notifications" {
+		request.Header.Set("Idempotency-Key", idempotencyKey)
 	}
 	response, err := f.api.Client().Do(request)
 	if err != nil {
