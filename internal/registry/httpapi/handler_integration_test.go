@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/telegram-notifications/internal/producer"
+	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
 	"github.com/jooservices/telegram-notifications/internal/registry"
 	registrydb "github.com/jooservices/telegram-notifications/internal/registry/postgres"
 	"github.com/jooservices/telegram-notifications/internal/registry/telegram"
@@ -53,13 +55,22 @@ func newRegistryFixture(t *testing.T, telegramHandler http.Handler) registryFixt
 	box := registry.NewAESBox(encryptionKey)
 	mux := http.NewServeMux()
 	key := "test-only-operator-key-with-32-characters"
-	Register(mux, registry.New(store, telegram.New(telegramServer.URL), box), key)
+	Register(mux, registry.New(store, telegram.New(telegramServer.URL), box), producer.New(producerdb.New(pool), key), key)
 	api := httptest.NewServer(mux)
 	t.Cleanup(api.Close)
 	return registryFixture{server: telegramServer, pool: pool, api: api, key: key, userID: time.Now().UnixNano()}
 }
 
 func (f registryFixture) request(t *testing.T, method, path, body string, authorized bool) (int, string) {
+	t.Helper()
+	key := ""
+	if authorized {
+		key = f.key
+	}
+	return f.requestWithKey(t, method, path, body, key)
+}
+
+func (f registryFixture) requestWithKey(t *testing.T, method, path, body, key string) (int, string) {
 	t.Helper()
 	request, err := http.NewRequest(method, f.api.URL+path, strings.NewReader(body))
 	if err != nil {
@@ -68,8 +79,8 @@ func (f registryFixture) request(t *testing.T, method, path, body string, author
 	if body != "" {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	if authorized {
-		request.Header.Set("Authorization", "Bearer "+f.key)
+	if key != "" {
+		request.Header.Set("Authorization", "Bearer "+key)
 	}
 	response, err := f.api.Client().Do(request)
 	if err != nil {

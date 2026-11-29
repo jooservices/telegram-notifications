@@ -42,4 +42,13 @@ if [[ "$unauthorized_status" != '401' || "$invalid_status" != '422' ]]; then
   exit 1
 fi
 
-echo 'health and operator smoke: OK'
+producer_status=$(curl --silent --max-time 2 --output "${smoke_dir}/producer.json" --write-out '%{http_code}' \
+  --header 'Content-Type: application/json' \
+  --data '{"destination_id":"00000000-0000-0000-0000-000000000000","text":"hello"}' \
+  "http://${HTTP_ADDR}/v1/producer/notifications")
+if [[ "$producer_status" != '401' ]]; then
+  echo 'producer authorization smoke contract failed' >&2
+  exit 1
+fi
+
+echo 'health, operator and producer smoke: OK'

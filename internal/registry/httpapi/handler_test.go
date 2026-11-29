@@ -7,12 +7,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jooservices/telegram-notifications/internal/producer"
 	"github.com/jooservices/telegram-notifications/internal/registry"
 )
 
 func TestOperatorRoutesRejectBadCredentialsAndRequests(t *testing.T) {
 	mux := http.NewServeMux()
-	Register(mux, registry.New(nil, nil, nil), "test-only-operator-key-with-32-characters")
+	Register(mux, registry.New(nil, nil, nil), nil, "test-only-operator-key-with-32-characters")
 	for _, tc := range []struct {
 		method, path, body, contentType, authorization string
 		status                                         int
@@ -57,12 +58,48 @@ func TestOperatorErrorMappingNeverLeaksInternalDetails(t *testing.T) {
 		{registry.ErrChanged, 409},
 		{registry.ErrDuplicate, 409},
 		{registry.ErrValidationUnavailable, 503},
+		{producer.ErrInvalid, 422},
+		{producer.ErrUnauthenticated, 401},
+		{producer.ErrForbidden, 403},
+		{producer.ErrNotFound, 404},
+		{producer.ErrDuplicate, 409},
 		{errors.New("database secret detail"), 500},
 	} {
 		response := httptest.NewRecorder()
 		respondFailure(response, tc.err)
 		if response.Code != tc.status || strings.Contains(response.Body.String(), "database secret detail") {
 			t.Errorf("unsafe error mapping: status=%d body=%q", response.Code, response.Body.String())
+		}
+	}
+}
+
+func TestProducerRoutesRejectMalformedRequestsBeforeStore(t *testing.T) {
+	mux := http.NewServeMux()
+	Register(mux, registry.New(nil, nil, nil), nil, "test-only-operator-key-with-32-characters")
+	for _, tc := range []struct {
+		method, path, body, key string
+		status                  int
+	}{
+		{"POST", "/v1/operator/producers", "{", "test-only-operator-key-with-32-characters", 400},
+		{"GET", "/v1/operator/producers/invalid", "", "test-only-operator-key-with-32-characters", 400},
+		{"POST", "/v1/operator/producers/invalid/disable", "", "test-only-operator-key-with-32-characters", 400},
+		{"POST", "/v1/operator/grants", "{", "test-only-operator-key-with-32-characters", 400},
+		{"POST", "/v1/operator/grants", `{"producer_id":"invalid","destination_id":"invalid"}`, "test-only-operator-key-with-32-characters", 400},
+		{"GET", "/v1/operator/grants/invalid", "", "test-only-operator-key-with-32-characters", 400},
+		{"POST", "/v1/operator/grants/invalid/revoke", "", "test-only-operator-key-with-32-characters", 400},
+		{"GET", "/v1/operator/audit?limit=not-a-number", "", "test-only-operator-key-with-32-characters", 400},
+		{"POST", "/v1/producer/notifications", "{", "producer-key", 400},
+		{"POST", "/v1/producer/notifications", `{"destination_id":"invalid","text":"hello"}`, "producer-key", 400},
+	} {
+		request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		if tc.body != "" {
+			request.Header.Set("Content-Type", "application/json")
+		}
+		request.Header.Set("Authorization", "Bearer "+tc.key)
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, request)
+		if response.Code != tc.status {
+			t.Errorf("%s %s: got %d want %d", tc.method, tc.path, response.Code, tc.status)
 		}
 	}
 }

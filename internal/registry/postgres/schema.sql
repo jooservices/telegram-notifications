@@ -22,3 +22,42 @@ CREATE TABLE IF NOT EXISTS telegram_destinations (
 );
 
 CREATE INDEX IF NOT EXISTS telegram_destinations_bot_id_idx ON telegram_destinations (bot_id);
+
+CREATE TABLE IF NOT EXISTS notification_producers (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    name text NOT NULL UNIQUE,
+    key_hash bytea NOT NULL UNIQUE,
+    status text NOT NULL CHECK (status IN ('active', 'disabled')),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS notification_grants (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    producer_id uuid NOT NULL REFERENCES notification_producers(id),
+    destination_id uuid NOT NULL REFERENCES telegram_destinations(id),
+    status text NOT NULL CHECK (status IN ('active', 'revoked')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (producer_id, destination_id)
+);
+
+CREATE TABLE IF NOT EXISTS notification_audit (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    actor text NOT NULL,
+    target_type text NOT NULL,
+    target_id uuid NOT NULL,
+    action text NOT NULL,
+    occurred_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS notification_outbox (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    producer_id uuid NOT NULL REFERENCES notification_producers(id),
+    destination_id uuid NOT NULL REFERENCES telegram_destinations(id),
+    text text NOT NULL CHECK (length(text) BETWEEN 1 AND 4096),
+    status text NOT NULL DEFAULT 'accepted' CHECK (status IN ('accepted')),
+    accepted_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS notification_outbox_accepted_at_idx ON notification_outbox (accepted_at);
+CREATE INDEX IF NOT EXISTS notification_audit_target_idx ON notification_audit (target_type, target_id, occurred_at DESC);

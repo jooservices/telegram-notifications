@@ -24,7 +24,11 @@ func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 func (s *Store) Ping(ctx context.Context) error {
 	var ready bool
 	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('telegram_bots') IS NOT NULL
-		AND to_regclass('telegram_destinations') IS NOT NULL`).Scan(&ready); err != nil {
+		AND to_regclass('telegram_destinations') IS NOT NULL
+		AND to_regclass('notification_producers') IS NOT NULL
+		AND to_regclass('notification_grants') IS NOT NULL
+		AND to_regclass('notification_audit') IS NOT NULL
+		AND to_regclass('notification_outbox') IS NOT NULL`).Scan(&ready); err != nil {
 		return err
 	}
 	if !ready {
