@@ -1,0 +1,23 @@
+name: MTProto POC
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  poc-unit-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: poc/mtproto
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: poc/mtproto/go.mod
+          cache-dependency-path: poc/mtproto/go.sum
+      - name: Test persistent identity and safe evidence
+        run: go test -race ./...
