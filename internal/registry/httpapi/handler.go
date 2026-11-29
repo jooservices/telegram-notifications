@@ -10,22 +10,25 @@ import (
 	"mime"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jooservices/telegram-notifications/internal/producer"
 	"github.com/jooservices/telegram-notifications/internal/registry"
 )
 
 var idPattern = regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
 
 type handler struct {
-	service *registry.Service
-	keyHash [32]byte
+	service   *registry.Service
+	producers *producer.Service
+	keyHash   [32]byte
 }
 
 // Register protects all operator routes with a configured bearer credential.
-func Register(mux *http.ServeMux, service *registry.Service, operatorKey string) {
-	h := &handler{service: service, keyHash: sha256.Sum256([]byte(operatorKey))}
+func Register(mux *http.ServeMux, service *registry.Service, producers *producer.Service, operatorKey string) {
+	h := &handler{service: service, producers: producers, keyHash: sha256.Sum256([]byte(operatorKey))}
 	routes := http.NewServeMux()
 	routes.HandleFunc("POST /v1/operator/bots", h.registerBot)
 	routes.HandleFunc("GET /v1/operator/bots/{id}", h.getBot)
@@ -35,7 +38,104 @@ func Register(mux *http.ServeMux, service *registry.Service, operatorKey string)
 	routes.HandleFunc("GET /v1/operator/destinations/{id}", h.getDestination)
 	routes.HandleFunc("POST /v1/operator/destinations/{id}/disable", h.disableDestination)
 	routes.HandleFunc("POST /v1/operator/destinations/{id}/validate", h.revalidateDestination)
+	routes.HandleFunc("POST /v1/operator/producers", h.registerProducer)
+	routes.HandleFunc("GET /v1/operator/producers/{id}", h.getProducer)
+	routes.HandleFunc("POST /v1/operator/producers/{id}/disable", h.disableProducer)
+	routes.HandleFunc("POST /v1/operator/grants", h.grant)
+	routes.HandleFunc("GET /v1/operator/grants/{id}", h.getGrant)
+	routes.HandleFunc("POST /v1/operator/grants/{id}/revoke", h.revokeGrant)
+	routes.HandleFunc("GET /v1/operator/audit", h.audit)
 	mux.Handle("/v1/operator/", h.authenticate(routes))
+	mux.HandleFunc("POST /v1/producer/notifications", h.submitNotification)
+}
+
+func (h *handler) registerProducer(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Name string `json:"name"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	value, err := h.producers.Register(r.Context(), input.Name)
+	respond(w, http.StatusCreated, value, err)
+}
+
+func (h *handler) getProducer(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validID(w, id) {
+		return
+	}
+	value, err := h.producers.Producer(r.Context(), id)
+	respond(w, http.StatusOK, value, err)
+}
+
+func (h *handler) disableProducer(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validID(w, id) {
+		return
+	}
+	value, err := h.producers.Disable(r.Context(), id)
+	respond(w, http.StatusOK, value, err)
+}
+
+func (h *handler) grant(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		ProducerID    string `json:"producer_id"`
+		DestinationID string `json:"destination_id"`
+	}
+	if !decode(w, r, &input) || !validID(w, input.ProducerID) || !validID(w, input.DestinationID) {
+		return
+	}
+	value, err := h.producers.Grant(r.Context(), input.ProducerID, input.DestinationID)
+	respond(w, http.StatusCreated, value, err)
+}
+
+func (h *handler) getGrant(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validID(w, id) {
+		return
+	}
+	value, err := h.producers.GrantRecord(r.Context(), id)
+	respond(w, http.StatusOK, value, err)
+}
+
+func (h *handler) revokeGrant(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validID(w, id) {
+		return
+	}
+	value, err := h.producers.Revoke(r.Context(), id)
+	respond(w, http.StatusOK, value, err)
+}
+
+func (h *handler) audit(w http.ResponseWriter, r *http.Request) {
+	limit := 50
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			respondError(w, http.StatusBadRequest, "invalid audit limit")
+			return
+		}
+		limit = parsed
+	}
+	value, err := h.producers.Audit(r.Context(), limit)
+	respond(w, http.StatusOK, value, err)
+}
+
+func (h *handler) submitNotification(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		DestinationID string `json:"destination_id"`
+		Text          string `json:"text"`
+	}
+	if !decode(w, r, &input) || !validID(w, input.DestinationID) {
+		return
+	}
+	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		key = ""
+	}
+	value, err := h.producers.Submit(r.Context(), key, input.DestinationID, input.Text)
+	respond(w, http.StatusAccepted, value, err)
 }
 
 func (h *handler) authenticate(next http.Handler) http.Handler {
@@ -150,7 +250,7 @@ func decode(w http.ResponseWriter, r *http.Request, target any) bool {
 		respondError(w, http.StatusUnsupportedMediaType, "application/json required")
 		return false
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		respondError(w, http.StatusBadRequest, "invalid JSON request")
@@ -176,6 +276,16 @@ func respond(w http.ResponseWriter, status int, value any, err error) {
 
 func respondFailure(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, producer.ErrInvalid):
+		respondError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, producer.ErrUnauthenticated):
+		respondError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, producer.ErrForbidden):
+		respondError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, producer.ErrNotFound):
+		respondError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, producer.ErrDuplicate):
+		respondError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, registry.ErrInvalidBot), errors.Is(err, registry.ErrInvalidDestination):
 		respondError(w, http.StatusUnprocessableEntity, err.Error())
 	case errors.Is(err, registry.ErrNotFound):

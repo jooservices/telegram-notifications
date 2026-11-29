@@ -130,7 +130,7 @@ func TestRegistryStoreRejectsStaleChangesAndDuplicates(t *testing.T) {
 	if _, err := store.ActiveBot(ctx, bot.ID); !errors.Is(err, registry.ErrInactive) {
 		t.Fatalf("disabled bot active: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `DROP TABLE telegram_destinations`); err != nil {
+	if _, err := pool.Exec(ctx, `DROP TABLE telegram_destinations CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.BeginRotation(ctx, bot.ID); err == nil {

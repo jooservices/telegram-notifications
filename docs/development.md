@@ -24,7 +24,15 @@ The operator API requires `Authorization: Bearer <OPERATOR_API_KEY>` on every `/
 
 Registration validates the token with Telegram `getMe`. Destination registration checks `getChat` and, for groups and channels, the bot's membership or channel posting right with `getChatMember`. Ordinary group members also need the chat's default text permission; restricted members need current membership and explicit text permission. Failed validation leaves no active registration. `POST /v1/operator/bots/{id}/disable` blocks new use. `POST /v1/operator/bots/{id}/rotate` with a replacement token disables the bot and its destinations before validation, then activates the new token only if its version is still current. A failed rotation leaves the bot disabled. Revalidate each destination after rotation using `POST /v1/operator/destinations/{id}/validate`; an invalid or late validation cannot reactivate a changed bot. `POST /v1/operator/destinations/{id}/disable` disables a destination. The stored token is AES-GCM encrypted; the encryption key is never stored in PostgreSQL.
 
-The registry is operator-only in this increment. Producer grants, notification submission and Telegram sending are later tickets. Token rotation does not imply Telegram message delivery or availability.
+Registry changes are operator-only. Token rotation does not imply Telegram message delivery or availability.
+
+## Producer access and initial submission
+
+Use the operator bearer key to `POST /v1/operator/producers` with `{"name":"speedtest"}`. The response includes a generated producer API key **once**; store it in the producer's secret store. `GET /v1/operator/producers/{id}` never returns the key. The database holds only its SHA-256 hash. Names are lowercase, 3–64 characters, and may contain digits, underscores and hyphens after the first letter.
+
+After registering a destination, `POST /v1/operator/grants` with its `destination_id` and the producer's `producer_id`. Read a grant with `GET /v1/operator/grants/{id}`. `POST /v1/operator/grants/{id}/revoke` stops new submissions to that destination immediately. `POST /v1/operator/producers/{id}/disable` stops all new submissions by that producer. Repeating a revoke or disable is safe. Granting the same pair again reactivates its grant and creates a new audit event. `GET /v1/operator/audit?limit=50` returns recent producer and grant changes with a credential fingerprint as actor, target, action, and timestamp; limit is 1–100.
+
+A producer uses `Authorization: Bearer <producer API key>` to `POST /v1/producer/notifications` with `{"destination_id":"<UUID>","text":"Hello"}`. A `202` response contains a durable outbox ID and `accepted` status. It does **not** mean Telegram delivery. Unknown or disabled producers receive `401`; producers without a current grant or with an inactive bot/destination receive `403`; no outbox row is written in either case. Authorization and insertion run in one PostgreSQL transaction with row locks, so revocation or disable cannot leave newly accepted unauthorized work. A grant revocation leaves notifications already accepted in the outbox; canceling accepted work is a separate operation. This increment has no idempotency key, receipt lookup, queue worker, or Telegram sending; those are separate tickets.
 
 ## Check health during a dependency outage
 

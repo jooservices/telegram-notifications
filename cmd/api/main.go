@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/telegram-notifications/internal/config"
 	"github.com/jooservices/telegram-notifications/internal/health"
+	"github.com/jooservices/telegram-notifications/internal/producer"
+	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
 	"github.com/jooservices/telegram-notifications/internal/registry"
 	"github.com/jooservices/telegram-notifications/internal/registry/httpapi"
 	registrydb "github.com/jooservices/telegram-notifications/internal/registry/postgres"
@@ -45,7 +47,7 @@ func run(ctx context.Context) error {
 
 	mux := http.NewServeMux()
 	health.Register(mux, store, settings.ReadyTimeout)
-	httpapi.Register(mux, service, settings.OperatorAPIKey)
+	httpapi.Register(mux, service, producer.New(producerdb.New(pool), settings.OperatorAPIKey), settings.OperatorAPIKey)
 	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,

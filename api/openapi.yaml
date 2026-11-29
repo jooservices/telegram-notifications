@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Telegram notifications API
-  version: 0.2.0
-  description: Health and operator registry contract. Producer authorization and notification submission follow in later increments.
+  version: 0.3.0
+  description: Health, registry, producer grants, and initial durable text submission contract. Idempotency and receipt lookup follow in the next increment.
 paths:
   /health/live:
     get:
@@ -170,6 +170,149 @@ paths:
                 $ref: '#/components/schemas/Destination'
         default:
           $ref: '#/components/responses/OperatorError'
+  /v1/operator/producers:
+    post:
+      operationId: registerProducer
+      summary: Register a producer and issue its API key once
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProducerInput'
+      responses:
+        '201':
+          description: Producer record and one-time API key. Store the key securely; reads never return it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedProducer'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/producers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    get:
+      operationId: getProducer
+      summary: Read a producer without its API key
+      responses:
+        '200':
+          description: Producer record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Producer'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/producers/{id}/disable:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    post:
+      operationId: disableProducer
+      summary: Disable a producer for new submissions
+      responses:
+        '200':
+          description: Disabled producer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Producer'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/grants:
+    post:
+      operationId: grantDestination
+      summary: Grant an active producer access to an active destination
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GrantInput'
+      responses:
+        '201':
+          description: Active grant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Grant'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/grants/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    get:
+      operationId: getGrant
+      summary: Read current grant state
+      responses:
+        '200':
+          description: Grant record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Grant'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/grants/{id}/revoke:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    post:
+      operationId: revokeGrant
+      summary: Revoke access for new submissions immediately
+      responses:
+        '200':
+          description: Revoked grant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Grant'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/audit:
+    get:
+      operationId: listGrantAudit
+      summary: Read recent producer and grant changes
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        '200':
+          description: Most recent audit entries, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Audit'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/producer/notifications:
+    post:
+      operationId: submitNotification
+      summary: Persist a text notification only when the producer has a current grant
+      description: Initial acceptance contract. No Telegram delivery or idempotency guarantee is provided in this increment.
+      security:
+        - producerBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotificationInput'
+      responses:
+        '202':
+          description: Persisted outbox receipt; accepted does not mean delivered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedReceipt'
+        default:
+          $ref: '#/components/responses/OperatorError'
 security:
   - operatorBearer: []
 components:
@@ -178,6 +321,10 @@ components:
       type: http
       scheme: bearer
       description: Operator API key. Use only over TLS outside loopback.
+    producerBearer:
+      type: http
+      scheme: bearer
+      description: Producer API key issued once by the operator. Use only over TLS outside loopback.
   parameters:
     IdentityID:
       name: id
@@ -188,12 +335,122 @@ components:
         format: uuid
   responses:
     OperatorError:
-      description: 'Safe error. Possible status codes: 400, 401, 404, 409, 415, 422, 500, 503.'
+      description: 'Safe error. Possible status codes: 400, 401, 403, 404, 409, 415, 422, 500, 503.'
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
+    ProducerInput:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          pattern: '^[a-z][a-z0-9_-]{2,63}$'
+    Producer:
+      type: object
+      additionalProperties: false
+      required: [id, name, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        status:
+          type: string
+          enum: [active, disabled]
+    IssuedProducer:
+      type: object
+      additionalProperties: false
+      required: [id, name, status, api_key]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        status:
+          type: string
+          enum: [active, disabled]
+        api_key:
+          type: string
+          description: Returned only by registration; never persisted in plaintext.
+    GrantInput:
+      type: object
+      additionalProperties: false
+      required: [producer_id, destination_id]
+      properties:
+        producer_id:
+          type: string
+          format: uuid
+        destination_id:
+          type: string
+          format: uuid
+    Grant:
+      type: object
+      additionalProperties: false
+      required: [id, producer_id, destination_id, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        producer_id:
+          type: string
+          format: uuid
+        destination_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [active, revoked]
+    Audit:
+      type: object
+      additionalProperties: false
+      required: [id, actor, target_type, target_id, action, occurred_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+        actor:
+          type: string
+          description: Fingerprint of the operator credential, without revealing it.
+        target_type:
+          type: string
+          enum: [producer, grant]
+        target_id:
+          type: string
+          format: uuid
+        action:
+          type: string
+          enum: [created, disabled, granted, revoked]
+        occurred_at:
+          type: string
+          format: date-time
+    NotificationInput:
+      type: object
+      additionalProperties: false
+      required: [destination_id, text]
+      properties:
+        destination_id:
+          type: string
+          format: uuid
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4096
+    AcceptedReceipt:
+      type: object
+      additionalProperties: false
+      required: [id, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          const: accepted
     BotTokenInput:
       type: object
       additionalProperties: false

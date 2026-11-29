@@ -1,0 +1,131 @@
+package producer
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"io"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+var (
+	ErrInvalid         = errors.New("invalid producer request")
+	ErrNotFound        = errors.New("producer resource not found")
+	ErrDuplicate       = errors.New("producer resource already exists")
+	ErrUnauthenticated = errors.New("producer authorization required")
+	ErrForbidden       = errors.New("producer is not granted this destination")
+)
+
+var producerName = regexp.MustCompile(`^[a-z][a-z0-9_-]{2,63}$`)
+
+type Producer struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+}
+
+type IssuedProducer struct {
+	Producer
+	APIKey string `json:"api_key"`
+}
+
+type Grant struct {
+	ID            string `json:"id"`
+	ProducerID    string `json:"producer_id"`
+	DestinationID string `json:"destination_id"`
+	Status        string `json:"status"`
+}
+
+type Audit struct {
+	ID         int64     `json:"id"`
+	Actor      string    `json:"actor"`
+	TargetType string    `json:"target_type"`
+	TargetID   string    `json:"target_id"`
+	Action     string    `json:"action"`
+	OccurredAt time.Time `json:"occurred_at"`
+}
+
+type Receipt struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+type Store interface {
+	CreateProducer(context.Context, string, [32]byte, string) (Producer, error)
+	GetProducer(context.Context, string) (Producer, error)
+	DisableProducer(context.Context, string, string) (Producer, error)
+	Grant(context.Context, string, string, string) (Grant, error)
+	GetGrant(context.Context, string) (Grant, error)
+	Revoke(context.Context, string, string) (Grant, error)
+	Audit(context.Context, int) ([]Audit, error)
+	Submit(context.Context, [32]byte, string, string) (Receipt, error)
+}
+
+type Service struct {
+	store  Store
+	actor  string
+	random io.Reader
+}
+
+func New(store Store, operatorKey string) *Service {
+	fingerprint := sha256.Sum256([]byte(operatorKey))
+	return &Service{store: store, actor: "operator:" + base64.RawURLEncoding.EncodeToString(fingerprint[:8]), random: rand.Reader}
+}
+
+func (s *Service) Register(ctx context.Context, name string) (IssuedProducer, error) {
+	if !producerName.MatchString(name) {
+		return IssuedProducer{}, ErrInvalid
+	}
+	secret := make([]byte, 32)
+	if _, err := io.ReadFull(s.random, secret); err != nil {
+		return IssuedProducer{}, err
+	}
+	key := base64.RawURLEncoding.EncodeToString(secret)
+	producer, err := s.store.CreateProducer(ctx, name, sha256.Sum256([]byte(key)), s.actor)
+	if err != nil {
+		return IssuedProducer{}, err
+	}
+	return IssuedProducer{Producer: producer, APIKey: key}, nil
+}
+
+func (s *Service) Producer(ctx context.Context, id string) (Producer, error) {
+	return s.store.GetProducer(ctx, id)
+}
+
+func (s *Service) Disable(ctx context.Context, id string) (Producer, error) {
+	return s.store.DisableProducer(ctx, id, s.actor)
+}
+
+func (s *Service) Grant(ctx context.Context, producerID, destinationID string) (Grant, error) {
+	return s.store.Grant(ctx, producerID, destinationID, s.actor)
+}
+
+func (s *Service) GrantRecord(ctx context.Context, id string) (Grant, error) {
+	return s.store.GetGrant(ctx, id)
+}
+
+func (s *Service) Revoke(ctx context.Context, id string) (Grant, error) {
+	return s.store.Revoke(ctx, id, s.actor)
+}
+
+func (s *Service) Audit(ctx context.Context, limit int) ([]Audit, error) {
+	if limit < 1 || limit > 100 {
+		return nil, ErrInvalid
+	}
+	return s.store.Audit(ctx, limit)
+}
+
+func (s *Service) Submit(ctx context.Context, key, destinationID, message string) (Receipt, error) {
+	if key == "" {
+		return Receipt{}, ErrUnauthenticated
+	}
+	if utf8.RuneCountInString(message) < 1 || utf8.RuneCountInString(message) > 4096 || strings.TrimSpace(message) == "" {
+		return Receipt{}, ErrInvalid
+	}
+	return s.store.Submit(ctx, sha256.Sum256([]byte(key)), destinationID, message)
+}
