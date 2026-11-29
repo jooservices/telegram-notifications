@@ -26,8 +26,7 @@ func main() {
 	}
 }
 
-// run sends at most one notification. Continuous dispatch and shared pacing
-// are added by the next delivery increment.
+// run attempts at most one due notification with shared bot and destination pacing.
 func run(ctx context.Context) error {
 	settings, err := config.Load()
 	if err != nil {

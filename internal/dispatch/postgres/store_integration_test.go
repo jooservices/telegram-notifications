@@ -540,6 +540,46 @@ func TestTwoReplicasShareBotAndDestinationPacing_AC1(t *testing.T) {
 	}
 }
 
+func TestBotPacingAppliesAcrossDifferentDestinations_AC1(t *testing.T) {
+	store, pool, firstID := fixture(t)
+	ctx := context.Background()
+	var botID, producerID, secondDestinationID, secondID string
+	if err := pool.QueryRow(ctx, `SELECT b.id::text,o.producer_id::text FROM telegram_bots b
+		JOIN telegram_destinations d ON d.bot_id=b.id
+		JOIN notification_outbox o ON o.destination_id=d.id WHERE o.id=$1`, firstID).Scan(&botID, &producerID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO telegram_destinations(bot_id,chat_id,chat_type,status)
+		VALUES($1,'-100124','channel','active') RETURNING id::text`, botID).Scan(&secondDestinationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO notification_outbox(producer_id,destination_id,text)
+		VALUES($1,$2,'second') RETURNING id::text`, producerID, secondDestinationID).Scan(&secondID); err != nil {
+		t.Fatal(err)
+	}
+	claims, err := store.Claim(ctx, 2, 30*time.Second)
+	if err != nil || len(claims) != 2 {
+		t.Fatalf("two destinations: %+v %v", claims, err)
+	}
+	first, second := claims[0], claims[1]
+	if first.BotID != second.BotID || first.DestinationID == second.DestinationID {
+		t.Fatalf("fixture did not share one bot across destinations: %+v %+v", first, second)
+	}
+	ready, err := store.Reserve(ctx, first, 450*time.Millisecond, 100*time.Millisecond)
+	if err != nil || !ready {
+		t.Fatalf("first bot slot: ready=%v err=%v", ready, err)
+	}
+	ready, err = New(pool).Reserve(ctx, second, 450*time.Millisecond, 100*time.Millisecond)
+	if err != nil || ready {
+		t.Fatalf("second destination bypassed bot slot: ready=%v err=%v", ready, err)
+	}
+	var status string
+	var due time.Time
+	if err := pool.QueryRow(ctx, `SELECT status,next_attempt_at FROM notification_outbox WHERE id=$1`, second.ID).Scan(&status, &due); err != nil || status != "accepted" || !due.After(time.Now()) {
+		t.Fatalf("bot-paced receipt: status=%s due=%s err=%v", status, due, err)
+	}
+}
+
 func TestTelegram429SchedulesRetryThenExhausts_AC2_AC3(t *testing.T) {
 	store, pool, id := fixture(t)
 	ctx := context.Background()
