@@ -97,9 +97,13 @@ func TestOutboxMigrationPreservesExistingReceipt(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, `ALTER TABLE notification_outbox DROP COLUMN idempotency_key,
 		DROP COLUMN payload_hash, DROP COLUMN lease_token, DROP COLUMN lease_until,
-		DROP COLUMN dispatch_started_at, DROP COLUMN attempt_count, DROP COLUMN completed_at,
+		DROP COLUMN dispatch_started_at, DROP COLUMN attempt_count, DROP COLUMN send_attempt_count,
+		DROP COLUMN next_attempt_at, DROP COLUMN failure_reason, DROP COLUMN completed_at,
 		DROP CONSTRAINT notification_outbox_status_check,
 		ADD CONSTRAINT notification_outbox_status_check CHECK(status IN ('accepted'))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TABLE notification_rate_limits`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Migrate(ctx); err != nil {
@@ -107,13 +111,18 @@ func TestOutboxMigrationPreservesExistingReceipt(t *testing.T) {
 	}
 	var text string
 	var idempotencyKey, payloadHash *string
-	var attempts int
-	if err := pool.QueryRow(ctx, `SELECT text, idempotency_key, encode(payload_hash, 'hex'), attempt_count
+	var attempts, sendAttempts, rateLimitTable int
+	var nextAttempt time.Time
+	if err := pool.QueryRow(ctx, `SELECT text, idempotency_key, encode(payload_hash, 'hex'), attempt_count,
+		send_attempt_count,next_attempt_at
 		FROM notification_outbox WHERE id = $1`, receiptID).
-		Scan(&text, &idempotencyKey, &payloadHash, &attempts); err != nil {
+		Scan(&text, &idempotencyKey, &payloadHash, &attempts, &sendAttempts, &nextAttempt); err != nil {
 		t.Fatal(err)
 	}
-	if text != "existing" || idempotencyKey != nil || payloadHash != nil || attempts != 0 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tablename='notification_rate_limits'`).Scan(&rateLimitTable); err != nil {
+		t.Fatal(err)
+	}
+	if text != "existing" || idempotencyKey != nil || payloadHash != nil || attempts != 0 || sendAttempts != 0 || nextAttempt.IsZero() || rateLimitTable != 1 {
 		t.Fatalf("legacy receipt changed: text=%q key=%v hash=%v attempts=%d", text, idempotencyKey, payloadHash, attempts)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET status='processing' WHERE id=$1`, receiptID); err != nil {

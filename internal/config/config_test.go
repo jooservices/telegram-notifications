@@ -14,16 +14,44 @@ func TestLoadDefaultsAndOverrides(t *testing.T) {
 	t.Setenv("HTTP_ADDR", "")
 	t.Setenv("READY_TIMEOUT", "")
 	t.Setenv("MAX_PENDING_NOTIFICATIONS", "")
+	t.Setenv("BOT_MIN_INTERVAL", "")
+	t.Setenv("DESTINATION_MIN_INTERVAL", "")
+	t.Setenv("MAX_SEND_ATTEMPTS", "")
 	settings, err := Load()
-	if err != nil || settings.ListenAddress != "127.0.0.1:8080" || settings.ReadyTimeout != 2*time.Second || settings.MaxPending != 10000 {
+	if err != nil || settings.ListenAddress != "127.0.0.1:8080" || settings.ReadyTimeout != 2*time.Second || settings.MaxPending != 10000 || settings.BotMinInterval != time.Second || settings.DestinationMinInterval != 2*time.Second || settings.MaxSendAttempts != 5 {
 		t.Fatalf("default config = %+v, %v", settings, err)
 	}
 	t.Setenv("HTTP_ADDR", "127.0.0.1:9000")
 	t.Setenv("READY_TIMEOUT", "750ms")
 	t.Setenv("MAX_PENDING_NOTIFICATIONS", "100")
+	t.Setenv("BOT_MIN_INTERVAL", "200ms")
+	t.Setenv("DESTINATION_MIN_INTERVAL", "300ms")
+	t.Setenv("MAX_SEND_ATTEMPTS", "2")
 	settings, err = Load()
-	if err != nil || settings.ListenAddress != "127.0.0.1:9000" || settings.ReadyTimeout != 750*time.Millisecond || settings.MaxPending != 100 {
+	if err != nil || settings.ListenAddress != "127.0.0.1:9000" || settings.ReadyTimeout != 750*time.Millisecond || settings.MaxPending != 100 || settings.BotMinInterval != 200*time.Millisecond || settings.DestinationMinInterval != 300*time.Millisecond || settings.MaxSendAttempts != 2 {
 		t.Fatalf("overridden config = %+v, %v", settings, err)
+	}
+}
+
+func TestLoadRejectsInvalidPacingAndRetryBudget(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://test:test@localhost:5432/testdb")
+	t.Setenv("OPERATOR_API_KEY", "test-only-operator-key-with-32-characters")
+	t.Setenv("REGISTRY_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
+	for _, tc := range []struct {
+		key    string
+		values []string
+	}{
+		{"BOT_MIN_INTERVAL", []string{"bad", "1ms", "2m"}},
+		{"DESTINATION_MIN_INTERVAL", []string{"bad", "1ms", "2m"}},
+		{"MAX_SEND_ATTEMPTS", []string{"bad", "0", "21"}},
+	} {
+		for _, value := range tc.values {
+			t.Setenv(tc.key, value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("%s=%q accepted", tc.key, value)
+			}
+		}
+		t.Setenv(tc.key, "")
 	}
 }
 

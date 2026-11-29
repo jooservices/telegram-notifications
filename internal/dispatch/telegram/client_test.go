@@ -3,10 +3,12 @@ package telegram
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jooservices/telegram-notifications/internal/dispatch"
 	"github.com/jooservices/telegram-notifications/internal/registry"
@@ -44,6 +46,7 @@ func TestSendUsesRegisteredCredentialAndRequiresMessageReceipt(t *testing.T) {
 		{http.StatusOK, `{"ok":false}`},
 		{http.StatusOK, `{"ok":true,"result":{}}`},
 		{http.StatusTooManyRequests, `{"ok":false}`},
+		{http.StatusForbidden, `{"ok":false}`},
 		{http.StatusOK, "invalid-json"},
 	} {
 		failure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -54,10 +57,41 @@ func TestSendUsesRegisteredCredentialAndRequiresMessageReceipt(t *testing.T) {
 		if err == nil {
 			t.Fatal("unproven Telegram success accepted")
 		}
-		if definite := response.code == http.StatusTooManyRequests || response.body == `{"ok":false}`; errors.Is(err, dispatch.ErrDefiniteFailure) != definite {
+		if definite := response.body == `{"ok":false}` && response.code != http.StatusTooManyRequests; errors.Is(err, dispatch.ErrDefiniteFailure) != definite {
 			t.Fatalf("wrong rejection classification: status=%d body=%s error=%v", response.code, response.body, err)
 		}
+		if response.code == http.StatusTooManyRequests {
+			var limited dispatch.RateLimitError
+			if !errors.As(err, &limited) || limited.Delay != time.Second {
+				t.Fatalf("429 did not use safe delay: %v", err)
+			}
+		}
 		failure.Close()
+	}
+}
+
+func TestSendUsesTelegramRetryAfter(t *testing.T) {
+	box := registry.NewAESBox([32]byte{1})
+	claim := testClaim(t, box)
+	for _, tc := range []struct {
+		body string
+		want time.Duration
+	}{
+		{`{"parameters":{"retry_after":3}}`, 3 * time.Second},
+		{`{"parameters":{"retry_after":99999}}`, 99999 * time.Second},
+		{`{"parameters":{"retry_after":999999999999}}`, time.Duration(math.MaxInt64/int64(time.Second)) * time.Second},
+		{`bad json`, time.Second},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		var limited dispatch.RateLimitError
+		err := New(server.URL, box).Send(context.Background(), claim)
+		server.Close()
+		if !errors.As(err, &limited) || limited.Delay != tc.want {
+			t.Fatalf("429 delay = %v, want %v", err, tc.want)
+		}
 	}
 }
 

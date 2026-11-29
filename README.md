@@ -1,6 +1,6 @@
 # Telegram notifications
 
-A shared outbound Telegram notification service for JOOservices producer projects. The current increment exposes health checks, an operator registry for bots and destinations, producer grants, audit, durable idempotent text submission, receipt lookup, and a one-shot bounded Telegram worker. Continuous dispatch and shared pacing follow in JOOTN-11.
+A shared outbound Telegram notification service for JOOservices producer projects. The current increment exposes health checks, an operator registry for bots and destinations, producer grants, audit, durable idempotent text submission, receipt lookup, and a bounded Telegram worker with shared bot and destination pacing. The worker is invoked one batch at a time; continuous scheduling remains a later increment.
 
 - [Business Requirements](https://jooservices.atlassian.net/wiki/pages/viewpage.action?pageId=22578074)
 - [MVP decision record](docs/decisions/0001-mvp-scope.md)

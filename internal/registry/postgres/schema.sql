@@ -63,7 +63,10 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     lease_until timestamptz,
     dispatch_started_at timestamptz,
     attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
-    completed_at timestamptz
+    send_attempt_count integer NOT NULL DEFAULT 0 CHECK (send_attempt_count >= 0),
+    next_attempt_at timestamptz NOT NULL DEFAULT now(),
+    completed_at timestamptz,
+    failure_reason text
 );
 
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS idempotency_key text;
@@ -72,7 +75,10 @@ ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS lease_token uuid;
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS lease_until timestamptz;
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS dispatch_started_at timestamptz;
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS attempt_count integer NOT NULL DEFAULT 0;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS send_attempt_count integer NOT NULL DEFAULT 0;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS next_attempt_at timestamptz NOT NULL DEFAULT now();
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS completed_at timestamptz;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS failure_reason text;
 ALTER TABLE notification_outbox DROP CONSTRAINT IF EXISTS notification_outbox_status_check;
 ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_status_check
     CHECK (status IN ('accepted', 'processing', 'delivered', 'failed', 'uncertain'));
@@ -82,6 +88,15 @@ CREATE INDEX IF NOT EXISTS notification_outbox_pending_idx
     ON notification_outbox (status) WHERE status = 'accepted';
 CREATE INDEX IF NOT EXISTS notification_outbox_claim_idx
     ON notification_outbox (accepted_at, id) WHERE status IN ('accepted', 'processing');
+CREATE INDEX IF NOT EXISTS notification_outbox_due_idx
+    ON notification_outbox (next_attempt_at, accepted_at, id) WHERE status = 'accepted';
+
+CREATE TABLE IF NOT EXISTS notification_rate_limits (
+    scope text NOT NULL CHECK (scope IN ('bot', 'destination')),
+    entity_id uuid NOT NULL,
+    next_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, entity_id)
+);
 
 CREATE INDEX IF NOT EXISTS notification_outbox_accepted_at_idx ON notification_outbox (accepted_at);
 CREATE INDEX IF NOT EXISTS notification_audit_target_idx ON notification_audit (target_type, target_id, occurred_at DESC);

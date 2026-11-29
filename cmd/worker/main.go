@@ -26,8 +26,7 @@ func main() {
 	}
 }
 
-// run sends at most one notification. Continuous dispatch and shared pacing
-// are added by the next delivery increment.
+// run attempts at most one due notification with shared bot and destination pacing.
 func run(ctx context.Context) error {
 	settings, err := config.Load()
 	if err != nil {
@@ -38,7 +37,8 @@ func run(ctx context.Context) error {
 		return errors.New("invalid PostgreSQL connection settings")
 	}
 	defer pool.Close()
-	worker := dispatch.New(dispatchdb.New(pool), telegram.New("https://api.telegram.org", registry.NewAESBox(settings.RegistryKey)), 30*time.Second, 1)
+	worker := dispatch.New(dispatchdb.New(pool), telegram.New("https://api.telegram.org", registry.NewAESBox(settings.RegistryKey)), 30*time.Second, 1,
+		dispatch.Policy{BotInterval: settings.BotMinInterval, DestinationInterval: settings.DestinationMinInterval, MaxSendAttempts: settings.MaxSendAttempts})
 	count, err := worker.RunOnce(ctx)
 	if err == nil {
 		log.Printf("processed %d notification", count)

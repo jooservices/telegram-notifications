@@ -28,7 +28,8 @@ func (s *Store) Ping(ctx context.Context) error {
 		AND to_regclass('notification_producers') IS NOT NULL
 		AND to_regclass('notification_grants') IS NOT NULL
 		AND to_regclass('notification_audit') IS NOT NULL
-		AND to_regclass('notification_outbox') IS NOT NULL`).Scan(&ready); err != nil {
+		AND to_regclass('notification_outbox') IS NOT NULL
+		AND to_regclass('notification_rate_limits') IS NOT NULL`).Scan(&ready); err != nil {
 		return err
 	}
 	if !ready {

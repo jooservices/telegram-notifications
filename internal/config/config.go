@@ -12,12 +12,15 @@ import (
 
 // Config is the validated runtime configuration for the API process.
 type Config struct {
-	ListenAddress  string
-	DatabaseURL    string
-	ReadyTimeout   time.Duration
-	OperatorAPIKey string
-	RegistryKey    [32]byte
-	MaxPending     int
+	ListenAddress          string
+	DatabaseURL            string
+	ReadyTimeout           time.Duration
+	OperatorAPIKey         string
+	RegistryKey            [32]byte
+	MaxPending             int
+	BotMinInterval         time.Duration
+	DestinationMinInterval time.Duration
+	MaxSendAttempts        int
 }
 
 // Load validates the configuration before opening a listener or connection pool.
@@ -60,6 +63,28 @@ func Load() (Config, error) {
 			return Config{}, errors.New("MAX_PENDING_NOTIFICATIONS must be between 1 and 1000000")
 		}
 	}
+	botInterval := time.Second
+	if raw := os.Getenv("BOT_MIN_INTERVAL"); raw != "" {
+		botInterval, err = time.ParseDuration(raw)
+		if err != nil || botInterval < 100*time.Millisecond || botInterval > time.Minute {
+			return Config{}, errors.New("BOT_MIN_INTERVAL must be between 100ms and 1m")
+		}
+	}
+	destinationInterval := 2 * time.Second
+	if raw := os.Getenv("DESTINATION_MIN_INTERVAL"); raw != "" {
+		destinationInterval, err = time.ParseDuration(raw)
+		if err != nil || destinationInterval < 100*time.Millisecond || destinationInterval > time.Minute {
+			return Config{}, errors.New("DESTINATION_MIN_INTERVAL must be between 100ms and 1m")
+		}
+	}
+	maxAttempts := 5
+	if raw := os.Getenv("MAX_SEND_ATTEMPTS"); raw != "" {
+		maxAttempts, err = strconv.Atoi(raw)
+		if err != nil || maxAttempts < 1 || maxAttempts > 20 {
+			return Config{}, errors.New("MAX_SEND_ATTEMPTS must be between 1 and 20")
+		}
+	}
 	return Config{ListenAddress: address, DatabaseURL: dsn, ReadyTimeout: timeout,
-		OperatorAPIKey: operatorKey, RegistryKey: key, MaxPending: maxPending}, nil
+		OperatorAPIKey: operatorKey, RegistryKey: key, MaxPending: maxPending,
+		BotMinInterval: botInterval, DestinationMinInterval: destinationInterval, MaxSendAttempts: maxAttempts}, nil
 }

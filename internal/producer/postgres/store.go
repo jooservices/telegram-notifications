@@ -166,9 +166,9 @@ func (s *Store) Submit(ctx context.Context, request producer.Submission) (produc
 	}
 	var existing producer.Receipt
 	var storedHash []byte
-	err = tx.QueryRow(ctx, `SELECT id::text,status,accepted_at,payload_hash FROM notification_outbox
+	err = tx.QueryRow(ctx, `SELECT id::text,status,accepted_at,payload_hash,coalesce(failure_reason,'') FROM notification_outbox
 		WHERE producer_id=$1 AND idempotency_key=$2`, producerID, request.IdempotencyKey).
-		Scan(&existing.ID, &existing.Status, &existing.AcceptedAt, &storedHash)
+		Scan(&existing.ID, &existing.Status, &existing.AcceptedAt, &storedHash, &existing.Reason)
 	if err == nil {
 		if !bytes.Equal(storedHash, request.PayloadHash[:]) {
 			return producer.Receipt{}, producer.ErrIdempotency
@@ -221,8 +221,8 @@ func (s *Store) Receipt(ctx context.Context, hash [32]byte, id string) (producer
 		return producer.Receipt{}, err
 	}
 	var receipt producer.Receipt
-	err = tx.QueryRow(ctx, `SELECT id::text,status,accepted_at FROM notification_outbox WHERE id=$1 AND producer_id=$2`, id, producerID).
-		Scan(&receipt.ID, &receipt.Status, &receipt.AcceptedAt)
+	err = tx.QueryRow(ctx, `SELECT id::text,status,accepted_at,coalesce(failure_reason,'') FROM notification_outbox WHERE id=$1 AND producer_id=$2`, id, producerID).
+		Scan(&receipt.ID, &receipt.Status, &receipt.AcceptedAt, &receipt.Reason)
 	if err != nil {
 		return producer.Receipt{}, classify(err)
 	}
