@@ -1,6 +1,6 @@
 # Telegram notifications
 
-A shared outbound Telegram notification service for JOOservices producer projects. The current increment exposes health checks, an operator registry for bots and destinations, producer grants, audit, and durable idempotent text submission with receipt lookup. Delivery rate control and Telegram sending follow in later increments.
+A shared outbound Telegram notification service for JOOservices producer projects. The current increment exposes health checks, an operator registry for bots and destinations, producer grants, audit, durable idempotent text submission, receipt lookup, and a one-shot bounded Telegram worker. Continuous dispatch and shared pacing follow in JOOTN-11.
 
 - [Business Requirements](https://jooservices.atlassian.net/wiki/pages/viewpage.action?pageId=22578074)
 - [MVP decision record](docs/decisions/0001-mvp-scope.md)
@@ -9,4 +9,4 @@ A shared outbound Telegram notification service for JOOservices producer project
 - [Confluence project home](https://jooservices.atlassian.net/wiki/pages/viewpage.action?pageId=22709320)
 - [Jira delivery](https://jooservices.atlassian.net/jira/software/projects/JOOTN)
 
-With Go 1.27.4 and an isolated PostgreSQL database available, configure the required environment, run `make migrate`, then `make build` and `./bin/telegram-notifications-api`. See the [development guide](docs/development.md) for keys, grants, migration and checks. Telegram delivery follows in later JOOTN tickets.
+With Go 1.27.4 and an isolated PostgreSQL database available, configure the required environment, run `make migrate`, then `make build` and `./bin/telegram-notifications-api`. The one-shot worker is `./bin/telegram-notifications-worker`. See the [development guide](docs/development.md) for keys, grants, delivery states, recovery and checks.

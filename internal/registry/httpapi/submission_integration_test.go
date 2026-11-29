@@ -15,9 +15,38 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/telegram-notifications/internal/dispatch"
+	dispatchdb "github.com/jooservices/telegram-notifications/internal/dispatch/postgres"
 	"github.com/jooservices/telegram-notifications/internal/producer"
 	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
 )
+
+type receiptGateway struct{}
+
+func (receiptGateway) Send(context.Context, dispatch.Claim) error { return nil }
+
+func TestProducerReceiptShowsWorkerDelivery_AC1(t *testing.T) {
+	fixture, destination := producerFixtureCapacity(t, 1)
+	identity := createProducer(t, fixture, fmt.Sprintf("delivery_%d", time.Now().UnixNano()))
+	grantProducer(t, fixture, identity.ID, destination.ID)
+	request := fmt.Sprintf(`{"destination_id":%q,"text":"hello"}`, destination.ID)
+	status, body := fixture.requestWithIdempotency(t, http.MethodPost, "/v1/producer/notifications", request, identity.APIKey, "delivery-key-001")
+	if status != http.StatusAccepted {
+		t.Fatalf("submission: %d %s", status, body)
+	}
+	var receipt producer.Receipt
+	if err := json.Unmarshal([]byte(body), &receipt); err != nil {
+		t.Fatal(err)
+	}
+	worker := dispatch.New(dispatchdb.New(fixture.pool), receiptGateway{}, 30*time.Second, 1)
+	if count, err := worker.RunOnce(context.Background()); err != nil || count != 1 {
+		t.Fatalf("worker: count=%d error=%v", count, err)
+	}
+	status, body = fixture.requestWithKey(t, http.MethodGet, "/v1/producer/notifications/"+receipt.ID, "", identity.APIKey)
+	if status != http.StatusOK || !strings.Contains(body, `"status":"delivered"`) {
+		t.Fatalf("delivery receipt invisible: %d %s", status, body)
+	}
+}
 
 func grantProducer(t *testing.T, fixture registryFixture, producerID, destinationID string) {
 	t.Helper()

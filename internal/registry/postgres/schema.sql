@@ -55,18 +55,33 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     producer_id uuid NOT NULL REFERENCES notification_producers(id),
     destination_id uuid NOT NULL REFERENCES telegram_destinations(id),
     text text NOT NULL CHECK (length(text) BETWEEN 1 AND 4096),
-    status text NOT NULL DEFAULT 'accepted' CHECK (status IN ('accepted')),
+    status text NOT NULL DEFAULT 'accepted' CHECK (status IN ('accepted', 'processing', 'delivered', 'failed', 'uncertain')),
     accepted_at timestamptz NOT NULL DEFAULT now(),
     idempotency_key text,
-    payload_hash bytea
+    payload_hash bytea,
+    lease_token uuid,
+    lease_until timestamptz,
+    dispatch_started_at timestamptz,
+    attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    completed_at timestamptz
 );
 
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS idempotency_key text;
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS payload_hash bytea;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS lease_token uuid;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS lease_until timestamptz;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS dispatch_started_at timestamptz;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS attempt_count integer NOT NULL DEFAULT 0;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS completed_at timestamptz;
+ALTER TABLE notification_outbox DROP CONSTRAINT IF EXISTS notification_outbox_status_check;
+ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_status_check
+    CHECK (status IN ('accepted', 'processing', 'delivered', 'failed', 'uncertain'));
 CREATE UNIQUE INDEX IF NOT EXISTS notification_outbox_idempotency_idx
     ON notification_outbox (producer_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS notification_outbox_pending_idx
     ON notification_outbox (status) WHERE status = 'accepted';
+CREATE INDEX IF NOT EXISTS notification_outbox_claim_idx
+    ON notification_outbox (accepted_at, id) WHERE status IN ('accepted', 'processing');
 
 CREATE INDEX IF NOT EXISTS notification_outbox_accepted_at_idx ON notification_outbox (accepted_at);
 CREATE INDEX IF NOT EXISTS notification_audit_target_idx ON notification_audit (target_type, target_id, occurred_at DESC);

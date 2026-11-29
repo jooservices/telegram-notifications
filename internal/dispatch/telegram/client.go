@@ -1,0 +1,64 @@
+package telegram
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/jooservices/telegram-notifications/internal/dispatch"
+	"github.com/jooservices/telegram-notifications/internal/registry"
+)
+
+type Client struct {
+	baseURL string
+	http    *http.Client
+	box     *registry.AESBox
+}
+
+var _ dispatch.Gateway = (*Client)(nil)
+
+func New(baseURL string, box *registry.AESBox) *Client {
+	return &Client{baseURL: strings.TrimRight(baseURL, "/"), http: &http.Client{Timeout: 10 * time.Second}, box: box}
+}
+
+func (c *Client) Send(ctx context.Context, claim dispatch.Claim) error {
+	token, err := c.box.Open(claim.BotSecret)
+	if err != nil {
+		return dispatch.ErrDefiniteFailure
+	}
+	form := url.Values{"chat_id": {claim.ChatID}, "text": {claim.Text}}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/bot"+url.PathEscape(token)+"/sendMessage", strings.NewReader(form.Encode()))
+	if err != nil {
+		return errors.New("cannot create Telegram request")
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response, err := c.http.Do(request)
+	if err != nil {
+		return errors.New("telegram send outcome unknown")
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode >= 400 && response.StatusCode < 500 {
+		return dispatch.ErrDefiniteFailure
+	}
+	var result struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			MessageID int64 `json:"message_id"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&result); err != nil {
+		return errors.New("telegram send outcome unknown")
+	}
+	if response.StatusCode == http.StatusOK && !result.OK {
+		return dispatch.ErrDefiniteFailure
+	}
+	if response.StatusCode != http.StatusOK || result.Result.MessageID <= 0 {
+		return errors.New("telegram send outcome unknown")
+	}
+	return nil
+}
