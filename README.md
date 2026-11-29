@@ -6,6 +6,7 @@ A shared outbound Telegram notification service for JOOservices producer project
 - [MVP decision record](docs/decisions/0001-mvp-scope.md)
 - [API contract](api/openapi.yaml)
 - [Local development](docs/development.md)
+- [Operating and recovery runbook](docs/operations.md)
 - [Confluence project home](https://jooservices.atlassian.net/wiki/pages/viewpage.action?pageId=22709320)
 - [Jira delivery](https://jooservices.atlassian.net/jira/software/projects/JOOTN)
 
