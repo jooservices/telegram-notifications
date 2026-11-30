@@ -1,0 +1,23 @@
+[Unit]
+Description=Telegram notifications worker loop instance %i
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=6
+
+[Service]
+Type=simple
+User=telegram-notifications
+EnvironmentFile=/etc/telegram-notifications/telegram-notifications.env
+ExecStart=/opt/telegram-notifications/bin/run-worker-loop.sh /opt/telegram-notifications/bin/telegram-notifications-worker
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=40s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
