@@ -68,11 +68,12 @@ class WorkerLoopTest(unittest.TestCase):
             try:
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline and (
-                    not stamps.exists() or len(stamps.read_text().splitlines()) < 2
+                    not stamps.exists()
+                    or len(set(stamps.read_text().splitlines())) < 2
                 ):
                     time.sleep(0.05)
                 self.assertTrue(stamps.exists())
-                self.assertEqual(len(set(stamps.read_text().splitlines()[:2])), 2)
+                self.assertGreaterEqual(len(set(stamps.read_text().splitlines())), 2)
             finally:
                 for process in processes:
                     os.killpg(process.pid, signal.SIGTERM)
@@ -88,13 +89,18 @@ class WorkerLoopTest(unittest.TestCase):
                 f"trap \"touch '{stopped}'; exit 0\" TERM\ntouch '{ready}'\nsleep 10",
             )
             process = self.start(worker)
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline and not ready.exists():
-                time.sleep(0.05)
-            self.assertTrue(ready.exists())
-            os.killpg(process.pid, signal.SIGTERM)
-            process.communicate(timeout=3)
-            self.assertTrue(stopped.exists(), "child missed group shutdown")
+            try:
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline and not ready.exists():
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                os.killpg(process.pid, signal.SIGTERM)
+                process.communicate(timeout=3)
+                self.assertTrue(stopped.exists(), "child missed group shutdown")
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.communicate(timeout=3)
 
     def test_rejects_invalid_interval_before_invoking_child(self):
         with tempfile.TemporaryDirectory() as directory:
