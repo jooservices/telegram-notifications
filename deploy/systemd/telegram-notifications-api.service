@@ -1,0 +1,20 @@
+[Unit]
+Description=Telegram notifications HTTP API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=telegram-notifications
+EnvironmentFile=/etc/telegram-notifications/telegram-notifications.env
+ExecStart=/opt/telegram-notifications/bin/telegram-notifications-api
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
