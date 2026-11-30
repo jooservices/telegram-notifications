@@ -53,7 +53,7 @@ class WorkerLoopTest(unittest.TestCase):
                 process.communicate(timeout=3)
             self.assertEqual(process.returncode, 0)
 
-    def test_child_failure_exits_nonzero_for_systemd_restart(self):
+    def test_child_failure_exits_nonzero_for_systemd_restart_AC2(self):
         with tempfile.TemporaryDirectory() as directory:
             worker = self.fake_worker(directory, "exit 7")
             process = self.start(worker)
@@ -80,7 +80,7 @@ class WorkerLoopTest(unittest.TestCase):
                 for process in processes:
                     process.communicate(timeout=3)
 
-    def test_group_shutdown_stops_a_running_child(self):
+    def test_group_shutdown_stops_a_running_child_AC2(self):
         with tempfile.TemporaryDirectory() as directory:
             ready = Path(directory) / "ready"
             stopped = Path(directory) / "stopped"
@@ -102,7 +102,7 @@ class WorkerLoopTest(unittest.TestCase):
                     os.killpg(process.pid, signal.SIGTERM)
                     process.communicate(timeout=3)
 
-    def test_rejects_invalid_interval_before_invoking_child(self):
+    def test_rejects_invalid_interval_before_invoking_child_AC2(self):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / "called"
             worker = self.fake_worker(directory, f"touch '{marker}'")
@@ -118,7 +118,7 @@ class WorkerLoopTest(unittest.TestCase):
         process.communicate(timeout=3)
         self.assertEqual(process.returncode, 2)
 
-    def test_unit_has_bounded_restart_and_group_shutdown(self):
+    def test_unit_has_bounded_restart_and_group_shutdown_AC2(self):
         unit = UNIT.read_text()
         self.assertIn("Restart=on-failure", unit)
         self.assertIn("RestartSec=5s", unit)
