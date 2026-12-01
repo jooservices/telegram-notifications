@@ -1,0 +1,10 @@
+*
+!bin/
+!bin/telegram-notifications-api
+!bin/telegram-notifications-migrate
+!bin/telegram-notifications-worker
+!bin/telegram-notifications-retention
+!bin/run-worker-loop.sh
+!deploy/
+!deploy/docker/
+!deploy/docker/Dockerfile
