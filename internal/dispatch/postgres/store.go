@@ -10,11 +10,21 @@ import (
 	"github.com/jooservices/telegram-notifications/internal/dispatch"
 )
 
-type Store struct{ pool *pgxpool.Pool }
+type Store struct {
+	pool        *pgxpool.Pool
+	dedup       bool
+	maxAttempts int
+}
 
 var _ dispatch.Store = (*Store)(nil)
 
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+
+// NewDedup enables reclaiming ambiguous work only after an MTProto transport
+// with Telegram random_id deduplication has been configured.
+func NewDedup(pool *pgxpool.Pool, maxAttempts int) *Store {
+	return &Store{pool: pool, dedup: true, maxAttempts: maxAttempts}
+}
 
 func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]dispatch.Claim, error) {
 	if limit < 1 || limit > 100 || lease <= 0 || lease > 5*time.Minute {
@@ -27,7 +37,7 @@ func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]di
 	defer func() { _ = tx.Rollback(ctx) }()
 	// A send may already have reached Telegram. Expired dispatched work is
 	// visible as uncertain and must never be reclaimed without dedup proof.
-	expiredIDs, err := expireDispatched(ctx, tx)
+	expiredIDs, err := expireDispatched(ctx, tx, s.dedup, s.maxAttempts)
 	if err != nil {
 		return nil, err
 	}
@@ -36,14 +46,14 @@ func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]di
 			return nil, err
 		}
 	}
-	claims, err := claimDue(ctx, tx, limit, lease)
+	claims, err := claimDue(ctx, tx, limit, lease, s.dedup)
 	if err != nil {
 		return nil, err
 	}
 	for index := range claims {
-		if err := tx.QueryRow(ctx, `SELECT d.chat_id,b.token_ciphertext,b.id::text FROM telegram_destinations d
+		if err := tx.QueryRow(ctx, `SELECT d.chat_id,d.chat_type,b.token_ciphertext,b.id::text FROM telegram_destinations d
 			JOIN telegram_bots b ON b.id=d.bot_id WHERE d.id=$1`, claims[index].DestinationID).
-			Scan(&claims[index].ChatID, &claims[index].BotSecret, &claims[index].BotID); err != nil {
+			Scan(&claims[index].ChatID, &claims[index].ChatType, &claims[index].BotSecret, &claims[index].BotID); err != nil {
 			return nil, err
 		}
 		if err := audit(ctx, tx, claims[index].ID, "claimed"); err != nil {
@@ -53,34 +63,47 @@ func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]di
 	return claims, tx.Commit(ctx)
 }
 
-func expireDispatched(ctx context.Context, tx pgx.Tx) ([]string, error) {
+func expireDispatched(ctx context.Context, tx pgx.Tx, dedup bool, maxAttempts int) ([]string, error) {
 	rows, err := tx.Query(ctx, `WITH due AS (
 		SELECT id FROM notification_outbox WHERE status='processing'
 		AND lease_until<=now() AND dispatch_started_at IS NOT NULL
+		AND ($1::boolean OR telegram_transport='bot_api')
 		ORDER BY lease_until,id FOR UPDATE SKIP LOCKED LIMIT 100)
-		UPDATE notification_outbox o SET status='uncertain',completed_at=now(),
-		lease_token=NULL,lease_until=NULL FROM due WHERE o.id=due.id RETURNING o.id::text`)
+		UPDATE notification_outbox o SET status='uncertain',
+		completed_at=CASE WHEN $1::boolean AND o.telegram_transport='mtproto'
+			AND o.telegram_random_id IS NOT NULL AND o.send_attempt_count<$2 THEN NULL ELSE now() END,
+		next_attempt_at=clock_timestamp()+interval '1 second',
+		lease_token=NULL,lease_until=NULL FROM due WHERE o.id=due.id RETURNING o.id::text`, dedup, maxAttempts)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-func claimDue(ctx context.Context, tx pgx.Tx, limit int, lease time.Duration) ([]dispatch.Claim, error) {
+func claimDue(ctx context.Context, tx pgx.Tx, limit int, lease time.Duration, dedup bool) ([]dispatch.Claim, error) {
 	rows, err := tx.Query(ctx, `WITH due AS (
-		SELECT id FROM notification_outbox WHERE (status='accepted' AND next_attempt_at<=clock_timestamp())
-		OR (status='processing' AND lease_until<=now() AND dispatch_started_at IS NULL)
+		SELECT id FROM notification_outbox WHERE
+		(status='accepted' AND next_attempt_at<=clock_timestamp()
+			AND ($3::boolean OR telegram_transport='bot_api'))
+		OR (status='uncertain' AND $3::boolean AND telegram_transport='mtproto'
+			AND telegram_random_id IS NOT NULL AND completed_at IS NULL AND next_attempt_at<=clock_timestamp())
+		OR (status='processing' AND lease_until<=now() AND dispatch_started_at IS NULL
+			AND ($3::boolean OR telegram_transport='bot_api'))
 		ORDER BY accepted_at,id FOR UPDATE SKIP LOCKED LIMIT $1)
 		UPDATE notification_outbox o SET status='processing',lease_token=gen_random_uuid(),
-		lease_until=now()+($2::double precision * interval '1 second'),attempt_count=attempt_count+1
+		lease_until=now()+($2::double precision * interval '1 second'),attempt_count=attempt_count+1,
+		dispatch_started_at=NULL,
+		telegram_transport=CASE WHEN $3::boolean THEN 'mtproto' ELSE o.telegram_transport END,
+		telegram_random_id=COALESCE(o.telegram_random_id,
+			(('x' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16))::bit(64)::bigint))
 		FROM due WHERE o.id=due.id
-		RETURNING o.id::text,o.lease_token::text,o.text,o.destination_id,o.attempt_count,o.lease_until`, limit, lease.Seconds())
+		RETURNING o.id::text,o.lease_token::text,o.text,o.destination_id,o.attempt_count,o.lease_until,o.telegram_random_id`, limit, lease.Seconds(), dedup)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (dispatch.Claim, error) {
 		var claim dispatch.Claim
-		err := row.Scan(&claim.ID, &claim.Token, &claim.Text, &claim.DestinationID, &claim.Attempt, &claim.LeaseUntil)
+		err := row.Scan(&claim.ID, &claim.Token, &claim.Text, &claim.DestinationID, &claim.Attempt, &claim.LeaseUntil, &claim.RandomID)
 		return claim, err
 	})
 }
@@ -210,6 +233,44 @@ func (s *Store) RetryAfter(ctx context.Context, claim dispatch.Claim, delay time
 		return err
 	}
 	if err := audit(ctx, tx, claim.ID, action); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// Ambiguous preserves the visible uncertain state while scheduling a retry
+// with the same random_id. Only a fenced MTProto claim may take this path.
+func (s *Store) Ambiguous(ctx context.Context, claim dispatch.Claim, delay time.Duration, maxAttempts int) error {
+	if !s.dedup || delay <= 0 || maxAttempts < 1 || maxAttempts > 20 {
+		return errors.New("ambiguous retry is not configured")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var id string
+	var exhausted bool
+	err = tx.QueryRow(ctx, `UPDATE notification_outbox SET status='uncertain',
+		completed_at=CASE WHEN send_attempt_count >= $4 THEN clock_timestamp() ELSE NULL END,
+		next_attempt_at=clock_timestamp()+($3::double precision * interval '1 second'),
+		lease_token=NULL,lease_until=NULL
+		WHERE id=$1 AND lease_token=$2 AND status='processing'
+		AND lease_until>clock_timestamp() AND dispatch_started_at IS NOT NULL
+		AND telegram_transport='mtproto' AND telegram_random_id=$5
+		RETURNING id::text,completed_at IS NOT NULL`,
+		claim.ID, claim.Token, delay.Seconds(), maxAttempts, claim.RandomID).Scan(&id, &exhausted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return dispatch.ErrStaleClaim
+	}
+	if err != nil {
+		return err
+	}
+	action := "uncertain_retry_scheduled"
+	if exhausted {
+		action = "uncertain_exhausted"
+	}
+	if err := audit(ctx, tx, id, action); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

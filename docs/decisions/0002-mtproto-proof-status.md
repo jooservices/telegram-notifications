@@ -1,6 +1,6 @@
 # MTProto duplicate-send evaluation (JOOTN-18)
 
-Status: **observed in two controlled cases**. The owner authorized the existing AI Flow bot and private chat for this POC. The [isolated harness](../../poc/mtproto/README.md) reused one durable `random_id` per marker; no Telegram notifications service code or AI Flow configuration changed. Bot token, chat ID and application hash remain outside this record.
+Status at JOOTN-18 close: **observed in two controlled cases**. The owner authorized the existing AI Flow bot and private chat for this POC. The [isolated harness](../../poc/mtproto/README.md) reused one durable `random_id` per marker; no Telegram notifications service code or AI Flow configuration changed in JOOTN-18. Bot token, chat ID and application hash remain outside this record. The table below is the JOOTN-18 snapshot; the subsequent JOOTN-12 implementation is described after it.
 
 | Topic | HTTP Bot API | MTProto |
 | --- | --- | --- |
@@ -22,5 +22,13 @@ The harness used gotd v0.166.1 and Go 1.27.4. The owner independently inspected 
 The timeout case cannot prove that its first request reached Telegram. The response-loss case proves the application can lose an acknowledged result and retry across restart and concurrent workers without a second observed message. These two cases support using MTProto with a durable `random_id` for the MVP's duplicate-safe retry path; they are not a universal exactly-once guarantee for every peer, network failure or Telegram server state.
 
 Decision: implement the MTProto transport and durable update reconciliation in JOOTN-12 before enabling automatic retry from `uncertain`. Keep the existing Bot API behavior—`uncertain` with no automatic retry—as the fallback until that implementation and its own tests pass. Do not claim strict duplicate prevention from the current Bot API worker or from this POC alone.
+
+## JOOTN-12 implementation and proof
+
+The worker now requires MTProto application credentials and a private persistent session directory; it fails startup when these settings are absent. A notification's `random_id` is stored in PostgreSQL before dispatch. An ambiguous MTProto result keeps the receipt `uncertain` and retries the same identity within the configured attempt limit. A lease token fences late results. Rows that were already ambiguous under the legacy Bot API remain terminal and are never replayed through MTProto. Operators must stop old Bot API workers before starting the new binary. The [runbook](../operations.md) describes that upgrade sequence.
+
+On the authorized private chat, the production-style gateway resolved a numeric chat ID with the bot's zero access hash and returned message ID 5117. A separate isolated database-to-gateway test deliberately discarded the first acknowledged result, restarted the store after lease expiry, and retried the same outbox row. Telegram returned message ID 5118 on both attempts; the owner confirmed the marker `JOOTN-12 outbox retry 143e4259d381248e` was visible once, and the receipt became `delivered` (Jira JOOTN-12 comment 27385). Integration tests additionally cover concurrent claim fencing, stale results, exhaustion, and legacy Bot API isolation. This is controlled evidence for a private chat; channel and supergroup delivery still require environment-specific acceptance before production use.
+
+The worker converges receipts through a repeated request with the same `random_id`, rather than a separate durable Telegram update consumer. If no acknowledgement arrives within the attempt budget, `uncertain` remains terminal for operator reconciliation. This bounded behavior does not assert a universal exactly-once guarantee.
 
 Sources: [Bot API `sendMessage`](https://core.telegram.org/bots/api#sendmessage), [MTProto `messages.sendMessage`](https://core.telegram.org/method/messages.sendMessage), [Telegram update and `random_id` semantics](https://core.telegram.org/api/updates), [bot authorization](https://core.telegram.org/method/auth.importBotAuthorization), [gotd client](https://github.com/gotd/td).

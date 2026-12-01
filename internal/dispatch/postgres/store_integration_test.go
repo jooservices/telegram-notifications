@@ -465,9 +465,230 @@ func TestClaimDueRespectsCanceledContext(t *testing.T) {
 	defer func() { _ = tx.Rollback(context.Background()) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := claimDue(ctx, tx, 1, time.Second); !errors.Is(err, context.Canceled) {
+	if _, err := claimDue(ctx, tx, 1, time.Second, false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled claim query: %v", err)
 	}
+}
+
+type ambiguousGateway struct {
+	randomIDs []int64
+	failFirst bool
+}
+
+func (g *ambiguousGateway) Send(_ context.Context, claim dispatch.Claim) (int64, error) {
+	g.randomIDs = append(g.randomIDs, claim.RandomID)
+	if g.failFirst && len(g.randomIDs) == 1 {
+		return 0, errors.New("response lost after Telegram may have accepted the send")
+	}
+	return 42, nil
+}
+
+func TestMTProtoAmbiguousRetryPreservesIdentityAndReceipt(t *testing.T) {
+	_, pool, id := fixture(t)
+	store := NewDedup(pool, 3)
+	gw := &ambiguousGateway{failFirst: true}
+	worker := dispatch.New(store, gw, 30*time.Second, 1,
+		dispatch.Policy{MaxSendAttempts: 3, RetryAmbiguous: true})
+	ctx := context.Background()
+	if count, err := worker.RunOnce(ctx); err != nil || count != 1 {
+		t.Fatalf("first attempt: count=%d err=%v", count, err)
+	}
+	var status string
+	var completed *time.Time
+	if err := pool.QueryRow(ctx, `SELECT status,completed_at FROM notification_outbox WHERE id=$1`, id).Scan(&status, &completed); err != nil || status != "uncertain" || completed != nil {
+		t.Fatalf("ambiguous receipt: status=%s completed=%v err=%v", status, completed, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET next_attempt_at=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	// A new worker instance exercises the persisted identity after restart.
+	restarted := dispatch.New(NewDedup(pool, 3), gw, 30*time.Second, 1,
+		dispatch.Policy{MaxSendAttempts: 3, RetryAmbiguous: true})
+	if count, err := restarted.RunOnce(ctx); err != nil || count != 1 {
+		t.Fatalf("restart attempt: count=%d err=%v", count, err)
+	}
+	if len(gw.randomIDs) != 2 || gw.randomIDs[0] == 0 || gw.randomIDs[0] != gw.randomIDs[1] {
+		t.Fatalf("random identity changed across retry: %v", gw.randomIDs)
+	}
+	var messageID int64
+	if err := pool.QueryRow(ctx, `SELECT status,telegram_message_id FROM notification_outbox WHERE id=$1`, id).Scan(&status, &messageID); err != nil || status != "delivered" || messageID != 42 {
+		t.Fatalf("receipt did not converge: status=%s message=%d err=%v", status, messageID, err)
+	}
+	var deliveredAudit int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM notification_audit WHERE target_id=$1 AND action='delivered'`, id).Scan(&deliveredAudit); err != nil || deliveredAudit != 1 {
+		t.Fatalf("terminal audit count=%d err=%v", deliveredAudit, err)
+	}
+}
+
+func TestMTProtoExpiredSendFencesLateResultAndConcurrentReclaim(t *testing.T) {
+	_, pool, id := fixture(t)
+	store := NewDedup(pool, 3)
+	ctx := context.Background()
+	first, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first claim: %+v %v", first, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, first[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET lease_until=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Claim(ctx, 1, 30*time.Second); err != nil { // Expires the old lease.
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET next_attempt_at=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan []dispatch.Claim, 2)
+	problems := make(chan error, 2)
+	var group sync.WaitGroup
+	for range 2 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			claims, err := store.Claim(ctx, 1, 30*time.Second)
+			results <- claims
+			problems <- err
+		}()
+	}
+	group.Wait()
+	close(results)
+	close(problems)
+	for problem := range problems {
+		if problem != nil {
+			t.Fatal(problem)
+		}
+	}
+	var second []dispatch.Claim
+	for claims := range results {
+		second = append(second, claims...)
+	}
+	if len(second) != 1 || second[0].RandomID != first[0].RandomID || second[0].Token == first[0].Token {
+		t.Fatalf("concurrent reclaim changed identity or owner: %+v", second)
+	}
+	if err := store.MarkDispatchStarted(ctx, second[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Complete(ctx, second[0], "delivered", 42); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Complete(ctx, first[0], "failed", 0); !errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("late result overwrote current result: %v", err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "delivered" {
+		t.Fatalf("terminal state=%s err=%v", status, err)
+	}
+}
+
+func TestLegacyBotAPIUncertainCannotEnterMTProtoRetry(t *testing.T) {
+	legacy, pool, id := fixture(t)
+	ctx := context.Background()
+	claims, err := legacy.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("legacy claim: %+v %v", claims, err)
+	}
+	if err := legacy.MarkDispatchStarted(ctx, claims[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Complete(ctx, claims[0], "uncertain", 0); err != nil {
+		t.Fatal(err)
+	}
+	if claims, err := NewDedup(pool, 3).Claim(ctx, 1, 30*time.Second); err != nil || len(claims) != 0 {
+		t.Fatalf("legacy ambiguous send was replayed: %+v %v", claims, err)
+	}
+	var transport string
+	if err := pool.QueryRow(ctx, `SELECT telegram_transport FROM notification_outbox WHERE id=$1`, id).Scan(&transport); err != nil || transport != "bot_api" {
+		t.Fatalf("legacy transport=%s err=%v", transport, err)
+	}
+}
+
+func TestAmbiguousRetryRejectsUnsafeOrStaleClaims(t *testing.T) {
+	_, pool, _ := fixture(t)
+	ctx := context.Background()
+	store := NewDedup(pool, 3)
+	if err := New(pool).Ambiguous(ctx, dispatch.Claim{}, time.Second, 3); err == nil {
+		t.Fatal("Bot API store accepted ambiguous retry")
+	}
+	if err := store.Ambiguous(ctx, dispatch.Claim{}, 0, 3); err == nil {
+		t.Fatal("zero retry delay accepted")
+	}
+	if err := store.Ambiguous(ctx, dispatch.Claim{}, time.Second, 0); err == nil {
+		t.Fatal("zero attempt limit accepted")
+	}
+	if err := store.Ambiguous(ctx, dispatch.Claim{}, time.Second, 21); err == nil {
+		t.Fatal("oversized attempt limit accepted")
+	}
+	claims, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim: %+v %v", claims, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, claims[0]); err != nil {
+		t.Fatal(err)
+	}
+	stale := claims[0]
+	stale.Token = "00000000-0000-0000-0000-000000000000"
+	if err := store.Ambiguous(ctx, stale, time.Second, 3); !errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("stale token accepted: %v", err)
+	}
+	badID := claims[0]
+	badID.ID = "invalid-uuid"
+	if err := store.Ambiguous(ctx, badID, time.Second, 3); err == nil || errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("SQL error hidden as stale claim: %v", err)
+	}
+	pool.Close()
+	if err := store.Ambiguous(ctx, claims[0], time.Second, 3); err == nil {
+		t.Fatal("closed pool accepted ambiguous result")
+	}
+}
+
+func TestAmbiguousExhaustionIsTerminalAndAuditFailureRollsBack(t *testing.T) {
+	t.Run("exhaustion", func(t *testing.T) {
+		_, pool, id := fixture(t)
+		store := NewDedup(pool, 1)
+		ctx := context.Background()
+		claims, err := store.Claim(ctx, 1, 30*time.Second)
+		if err != nil || len(claims) != 1 {
+			t.Fatalf("claim: %+v %v", claims, err)
+		}
+		if err := store.MarkDispatchStarted(ctx, claims[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Ambiguous(ctx, claims[0], time.Second, 1); err != nil {
+			t.Fatal(err)
+		}
+		var status string
+		var completed *time.Time
+		if err := pool.QueryRow(ctx, `SELECT status,completed_at FROM notification_outbox WHERE id=$1`, id).Scan(&status, &completed); err != nil || status != "uncertain" || completed == nil {
+			t.Fatalf("exhausted receipt: status=%s completed=%v err=%v", status, completed, err)
+		}
+		if claims, err := store.Claim(ctx, 1, 30*time.Second); err != nil || len(claims) != 0 {
+			t.Fatalf("exhausted notification was retried: %+v %v", claims, err)
+		}
+	})
+	t.Run("audit rollback", func(t *testing.T) {
+		_, pool, id := fixture(t)
+		store := NewDedup(pool, 3)
+		ctx := context.Background()
+		claims, err := store.Claim(ctx, 1, 30*time.Second)
+		if err != nil || len(claims) != 1 {
+			t.Fatalf("claim: %+v %v", claims, err)
+		}
+		if err := store.MarkDispatchStarted(ctx, claims[0]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `DROP TABLE notification_audit`); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Ambiguous(ctx, claims[0], time.Second, 3); err == nil {
+			t.Fatal("state transition committed without audit")
+		}
+		var status string
+		if err := pool.QueryRow(ctx, `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "processing" {
+			t.Fatalf("transition failed to roll back: status=%s err=%v", status, err)
+		}
+	})
 }
 
 func TestTwoReplicasShareBotAndDestinationPacing_AC1(t *testing.T) {

@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -21,6 +23,42 @@ type Config struct {
 	BotMinInterval         time.Duration
 	DestinationMinInterval time.Duration
 	MaxSendAttempts        int
+}
+
+// MTProtoWorkerConfig is separate from the API config. Only a sender needs
+// application credentials and a private, instance-owned session directory.
+type MTProtoWorkerConfig struct {
+	AppID       int
+	AppHash     string
+	SessionRoot string
+}
+
+func LoadMTProtoWorker() (MTProtoWorkerConfig, error) {
+	appID, err := strconv.Atoi(os.Getenv("MTPROTO_APP_ID"))
+	if err != nil || appID <= 0 {
+		return MTProtoWorkerConfig{}, errors.New("MTPROTO_APP_ID must be positive")
+	}
+	appHash := os.Getenv("MTPROTO_APP_HASH")
+	if len(appHash) != 32 {
+		return MTProtoWorkerConfig{}, errors.New("MTPROTO_APP_HASH must be 32 characters")
+	}
+	for _, ch := range appHash {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			return MTProtoWorkerConfig{}, errors.New("MTPROTO_APP_HASH must be hexadecimal")
+		}
+	}
+	root := os.Getenv("MTPROTO_SESSION_DIR")
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
+		return MTProtoWorkerConfig{}, errors.New("MTPROTO_SESSION_DIR must be an absolute private path")
+	}
+	instance := os.Getenv("MTPROTO_SESSION_INSTANCE")
+	if instance == "" {
+		instance = "default"
+	}
+	if len(instance) > 64 || strings.Trim(instance, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != "" || instance == "." || instance == ".." {
+		return MTProtoWorkerConfig{}, errors.New("MTPROTO_SESSION_INSTANCE must be a safe instance name")
+	}
+	return MTProtoWorkerConfig{AppID: appID, AppHash: appHash, SessionRoot: filepath.Join(root, instance)}, nil
 }
 
 // Load validates the configuration before opening a listener or connection pool.

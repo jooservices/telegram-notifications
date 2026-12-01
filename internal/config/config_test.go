@@ -110,3 +110,31 @@ func TestLoadRejectsMissingOperatorAndEncryptionKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadMTProtoWorker(t *testing.T) {
+	t.Setenv("MTPROTO_APP_ID", "12345")
+	t.Setenv("MTPROTO_APP_HASH", "0123456789abcdef0123456789abcdef")
+	t.Setenv("MTPROTO_SESSION_DIR", "/tmp/jootn-test-session")
+	t.Setenv("MTPROTO_SESSION_INSTANCE", "")
+	got, err := LoadMTProtoWorker()
+	if err != nil || got.AppID != 12345 || got.SessionRoot != "/tmp/jootn-test-session/default" {
+		t.Fatalf("valid worker config: %#v %v", got, err)
+	}
+	t.Setenv("MTPROTO_SESSION_INSTANCE", "worker-2")
+	if got, err := LoadMTProtoWorker(); err != nil || got.SessionRoot != "/tmp/jootn-test-session/worker-2" {
+		t.Fatalf("instance isolation: %#v %v", got, err)
+	}
+	for _, tt := range []struct{ key, value string }{
+		{"MTPROTO_APP_ID", "0"}, {"MTPROTO_APP_ID", "bad"},
+		{"MTPROTO_APP_HASH", "short"}, {"MTPROTO_APP_HASH", strings.Repeat("z", 32)},
+		{"MTPROTO_SESSION_DIR", "relative/path"}, {"MTPROTO_SESSION_DIR", "/"},
+		{"MTPROTO_SESSION_INSTANCE", "../other"},
+	} {
+		t.Run(tt.key+"="+tt.value, func(t *testing.T) {
+			t.Setenv(tt.key, tt.value)
+			if _, err := LoadMTProtoWorker(); err == nil || strings.Contains(err.Error(), "0123456789abcdef") {
+				t.Fatalf("invalid worker setting accepted or leaked: %v", err)
+			}
+		})
+	}
+}

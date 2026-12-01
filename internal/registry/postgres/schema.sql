@@ -94,6 +94,17 @@ ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS next_attempt_at timesta
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS completed_at timestamptz;
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS failure_reason text;
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS telegram_message_id bigint;
+-- Existing Bot API rows keep NULL. An already ambiguous legacy send must never
+-- be replayed using a newly generated MTProto identity.
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS telegram_random_id bigint;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS telegram_transport text NOT NULL DEFAULT 'bot_api';
+ALTER TABLE notification_outbox DROP CONSTRAINT IF EXISTS notification_outbox_telegram_transport_check;
+ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_telegram_transport_check
+    CHECK (telegram_transport IN ('bot_api', 'mtproto'));
+ALTER TABLE notification_outbox ALTER COLUMN telegram_random_id SET DEFAULT
+    (('x' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16))::bit(64)::bigint);
+CREATE UNIQUE INDEX IF NOT EXISTS notification_outbox_random_id_idx
+    ON notification_outbox (telegram_random_id) WHERE telegram_random_id IS NOT NULL;
 ALTER TABLE notification_outbox ALTER COLUMN text DROP NOT NULL;
 ALTER TABLE notification_outbox DROP CONSTRAINT IF EXISTS notification_outbox_text_check;
 ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_text_check

@@ -73,6 +73,32 @@ func testSubmission(destinationID string) producer.Submission {
 	return producer.Submission{KeyHash: [32]byte{1}, DestinationID: destinationID, Text: "hello", IdempotencyKey: "fixture-001", PayloadHash: [32]byte{2}, Capacity: 10000}
 }
 
+func TestRetryPendingUncertainCountsAgainstQueueCapacity(t *testing.T) {
+	store, pool, _, destination, _ := fixture(t)
+	ctx := context.Background()
+	first, err := store.Submit(ctx, testSubmission(destination.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET status='uncertain',
+		telegram_transport='mtproto',completed_at=NULL WHERE id=$1`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	second := testSubmission(destination.ID)
+	second.IdempotencyKey = "fixture-002"
+	second.PayloadHash = [32]byte{3}
+	second.Capacity = 1
+	if _, err := store.Submit(ctx, second); !errors.Is(err, producer.ErrCapacity) {
+		t.Fatalf("retry-pending uncertainty bypassed capacity: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET completed_at=now() WHERE id=$1`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Submit(ctx, second); err != nil {
+		t.Fatalf("completed uncertain work still consumed capacity: %v", err)
+	}
+}
+
 func TestRetentionPolicyWriteRollsBackOnAuditFailure(t *testing.T) {
 	store, pool, identity, _, _ := fixture(t)
 	ctx := context.Background()

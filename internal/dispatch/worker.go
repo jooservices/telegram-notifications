@@ -17,7 +17,9 @@ type Claim struct {
 	DestinationID string
 	BotID         string
 	ChatID        string
+	ChatType      string
 	BotSecret     []byte
+	RandomID      int64
 	Attempt       int
 	LeaseUntil    time.Time
 }
@@ -27,6 +29,7 @@ type Store interface {
 	Reserve(context.Context, Claim, time.Duration, time.Duration) (bool, error)
 	MarkDispatchStarted(context.Context, Claim) error
 	RetryAfter(context.Context, Claim, time.Duration, int) error
+	Ambiguous(context.Context, Claim, time.Duration, int) error
 	Complete(context.Context, Claim, string, int64) error
 }
 
@@ -52,6 +55,7 @@ type Policy struct {
 	BotInterval         time.Duration
 	DestinationInterval time.Duration
 	MaxSendAttempts     int
+	RetryAmbiguous      bool
 }
 
 func New(store Store, gateway Gateway, lease time.Duration, batch int, policy Policy) *Worker {
@@ -83,6 +87,12 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 			var limited RateLimitError
 			if errors.As(sendErr, &limited) {
 				if err := w.store.RetryAfter(ctx, claim, limited.Delay, w.policy.MaxSendAttempts); err != nil {
+					return attempted, err
+				}
+				continue
+			}
+			if !errors.Is(sendErr, ErrDefiniteFailure) && w.policy.RetryAmbiguous {
+				if err := w.store.Ambiguous(ctx, claim, time.Second, w.policy.MaxSendAttempts); err != nil {
 					return attempted, err
 				}
 				continue
