@@ -53,6 +53,19 @@
       "requiresServices": []
     },
     {
+      "name": "mtproto-poc-race",
+      "group": "test",
+      "order": 2,
+      "cmd": "go test -race ./...",
+      "cwd": "poc/mtproto",
+      "when": [
+        "poc/mtproto/**/*.go"
+      ],
+      "parallel": "",
+      "expectedSeconds": 30,
+      "requiresServices": []
+    },
+    {
       "name": "format",
       "group": "static",
       "order": 1,
@@ -135,6 +148,7 @@
     "tests/test_*.py",
     "internal/**/*_test.go",
     "cmd/**/*_test.go",
+    "poc/mtproto/*_test.go",
     "scripts/test_smoke.py"
   ],
   "testNamePatterns": [
@@ -177,6 +191,7 @@
     "README.md",
     ".gitignore",
     "tests/**",
+    "poc/**",
     "go.mod",
     "go.sum",
     "Makefile",

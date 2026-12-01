@@ -6,7 +6,7 @@ import (
 	"github.com/gotd/td/tg"
 )
 
-func TestMessageIDFromUpdatesMatchesPersistedRandomID(t *testing.T) {
+func TestAC2MessageIDFromUpdatesMatchesPersistedRandomID(t *testing.T) {
 	result := &tg.Updates{Updates: []tg.UpdateClass{
 		&tg.UpdateMessageID{RandomID: 8, ID: 80},
 		&tg.UpdateMessageID{RandomID: 7, ID: 70},

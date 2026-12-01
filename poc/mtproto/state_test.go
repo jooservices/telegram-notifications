@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestStatePersistsIdentityAcrossRestart(t *testing.T) {
+func TestAC1StatePersistsIdentityAcrossRestart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "proof")
 	created, err := createState(dir, "@test_destination", "test event")
 	if err != nil {
@@ -49,7 +49,7 @@ func TestAttemptEvidenceContainsNoMessageOrCredentials(t *testing.T) {
 	}
 }
 
-func TestConcurrentInitializationCreatesOneIdentity(t *testing.T) {
+func TestAC2ConcurrentInitializationCreatesOneIdentity(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "proof")
 	var wg sync.WaitGroup
 	results := make(chan error, 2)
@@ -101,5 +101,23 @@ func TestLiveSendRequiresExplicitOptIn(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "attempts.jsonl")); !os.IsNotExist(err) {
 		t.Fatal("attempt recorded without opt-in")
+	}
+}
+
+func TestAC3AppCredentialsRequiredBeforeLiveSend(t *testing.T) {
+	t.Setenv("POC_TARGET", "@test_destination")
+	t.Setenv("POC_TEXT", "test event")
+	t.Setenv("POC_APP_ID", "0")
+	t.Setenv("POC_APP_HASH", "")
+	t.Setenv("POC_BOT_TOKEN", "")
+	dir := filepath.Join(t.TempDir(), "proof")
+	if _, err := createState(dir, "@test_destination", "test event"); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("send", dir, filepath.Join(t.TempDir(), "session"), 0, false, true); err == nil {
+		t.Fatal("send accepted missing app and bot credentials")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "attempts.jsonl")); !os.IsNotExist(err) {
+		t.Fatal("attempt recorded with invalid credentials")
 	}
 }
