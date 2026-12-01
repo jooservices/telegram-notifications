@@ -20,6 +20,7 @@ type Claim struct {
 	ChatType      string
 	BotSecret     []byte
 	RandomID      int64
+	WasUncertain  bool
 	Attempt       int
 	LeaseUntil    time.Time
 }
@@ -98,7 +99,7 @@ func (w *Worker) RunOnce(ctx context.Context) (int, error) {
 				continue
 			}
 			status = "uncertain"
-			if errors.Is(sendErr, ErrDefiniteFailure) {
+			if errors.Is(sendErr, ErrDefiniteFailure) && !claim.WasUncertain {
 				status = "failed"
 			}
 			messageID = 0

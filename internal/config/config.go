@@ -42,8 +42,8 @@ func LoadMTProtoWorker() (MTProtoWorkerConfig, error) {
 	if len(appHash) != 32 {
 		return MTProtoWorkerConfig{}, errors.New("MTPROTO_APP_HASH must be 32 characters")
 	}
-	for _, ch := range appHash {
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+	for i := 0; i < len(appHash); i++ {
+		if strings.IndexByte("0123456789abcdefABCDEF", appHash[i]) < 0 {
 			return MTProtoWorkerConfig{}, errors.New("MTPROTO_APP_HASH must be hexadecimal")
 		}
 	}

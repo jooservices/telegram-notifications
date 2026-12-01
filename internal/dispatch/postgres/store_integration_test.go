@@ -465,7 +465,7 @@ func TestClaimDueRespectsCanceledContext(t *testing.T) {
 	defer func() { _ = tx.Rollback(context.Background()) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := claimDue(ctx, tx, 1, time.Second, false); !errors.Is(err, context.Canceled) {
+	if _, err := claimDue(ctx, tx, 1, time.Second, false, 0); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled claim query: %v", err)
 	}
 }
@@ -601,6 +601,214 @@ func TestLegacyBotAPIUncertainCannotEnterMTProtoRetry(t *testing.T) {
 	var transport string
 	if err := pool.QueryRow(ctx, `SELECT telegram_transport FROM notification_outbox WHERE id=$1`, id).Scan(&transport); err != nil || transport != "bot_api" {
 		t.Fatalf("legacy transport=%s err=%v", transport, err)
+	}
+}
+
+func TestMTProtoRetryKeepsOriginalPeerAfterDestinationRevalidation(t *testing.T) {
+	_, pool, id := fixture(t)
+	store := NewDedup(pool, 3)
+	ctx := context.Background()
+	first, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(first) != 1 || first[0].ChatID != "-100123" || first[0].ChatType != "channel" {
+		t.Fatalf("initial peer: %+v %v", first, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, first[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ambiguous(ctx, first[0], time.Second, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE telegram_destinations SET chat_id='-100999',chat_type='supergroup' WHERE id=$1`, first[0].DestinationID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET next_attempt_at=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(retry) != 1 || retry[0].RandomID != first[0].RandomID ||
+		retry[0].ChatID != first[0].ChatID || retry[0].ChatType != first[0].ChatType {
+		t.Fatalf("retry changed peer or random ID: first=%+v retry=%+v err=%v", first, retry, err)
+	}
+}
+
+func TestUncertainReceiptSurvivesPacingRestartAndLaterFloodWait(t *testing.T) {
+	_, pool, id := fixture(t)
+	store := NewDedup(pool, 3)
+	ctx := context.Background()
+	first, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("initial claim: %+v %v", first, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, first[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ambiguous(ctx, first[0], time.Second, 3); err != nil {
+		t.Fatal(err)
+	}
+	forceDue := func() {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET next_attempt_at=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forceDue()
+	second, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(second) != 1 || !second[0].WasUncertain {
+		t.Fatalf("retry lost uncertainty: %+v %v", second, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET lease_until=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	third, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(third) != 1 || !third[0].WasUncertain {
+		t.Fatalf("pre-dispatch restart lost uncertainty: %+v %v", third, err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_rate_limits(scope,entity_id,next_at)
+		VALUES('bot',$1,now()+interval '1 minute') ON CONFLICT(scope,entity_id) DO UPDATE SET next_at=EXCLUDED.next_at`, third[0].BotID); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := store.Reserve(ctx, third[0], time.Second, time.Second); err != nil || ready {
+		t.Fatalf("paced retry should wait: ready=%v err=%v", ready, err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "uncertain" {
+		t.Fatalf("pacing erased uncertain receipt: status=%s err=%v", status, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_rate_limits SET next_at=now()-interval '1 second'`); err != nil {
+		t.Fatal(err)
+	}
+	forceDue()
+	fourth, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(fourth) != 1 || !fourth[0].WasUncertain {
+		t.Fatalf("paced claim lost uncertainty: %+v %v", fourth, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, fourth[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RetryAfter(ctx, fourth[0], time.Second, 3); err != nil {
+		t.Fatal(err)
+	}
+	var completed *time.Time
+	if err := pool.QueryRow(ctx, `SELECT status,completed_at FROM notification_outbox WHERE id=$1`, id).Scan(&status, &completed); err != nil || status != "uncertain" || completed != nil {
+		t.Fatalf("429 erased prior uncertainty: status=%s completed=%v err=%v", status, completed, err)
+	}
+	forceDue()
+	fifth, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(fifth) != 1 || !fifth[0].WasUncertain {
+		t.Fatalf("bounded final claim lost uncertainty: %+v %v", fifth, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, fifth[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RetryAfter(ctx, fifth[0], time.Second, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status,completed_at FROM notification_outbox WHERE id=$1`, id).Scan(&status, &completed); err != nil || status != "uncertain" || completed == nil {
+		t.Fatalf("exhausted flood wait falsely failed or reopened receipt: status=%s completed=%v err=%v", status, completed, err)
+	}
+}
+
+func TestReducedAttemptBudgetCannotReclaimUncertainWork(t *testing.T) {
+	_, pool, id := fixture(t)
+	ctx := context.Background()
+	store := NewDedup(pool, 3)
+	claims, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim: %+v %v", claims, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, claims[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ambiguous(ctx, claims[0], time.Second, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET next_attempt_at=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	// A restarted worker with a lower MAX_SEND_ATTEMPTS must not send again.
+	reduced := NewDedup(pool, 1)
+	if claims, err := reduced.Claim(ctx, 1, 30*time.Second); err != nil || len(claims) != 0 {
+		t.Fatalf("budget reduction permitted another send: %+v %v", claims, err)
+	}
+	var status string
+	var completed *time.Time
+	if err := pool.QueryRow(ctx, `SELECT status,completed_at FROM notification_outbox WHERE id=$1`, id).Scan(&status, &completed); err != nil || status != "uncertain" || completed == nil {
+		t.Fatalf("exhausted receipt not terminal: status=%s completed=%v err=%v", status, completed, err)
+	}
+}
+
+func TestStoreRejectsFailedTerminalAfterEarlierUncertainSend(t *testing.T) {
+	_, pool, id := fixture(t)
+	store := NewDedup(pool, 3)
+	ctx := context.Background()
+	first, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first claim: %+v %v", first, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, first[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ambiguous(ctx, first[0], time.Second, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_outbox SET next_attempt_at=now()-interval '1 second' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(retry) != 1 {
+		t.Fatalf("retry claim: %+v %v", retry, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, retry[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Complete(ctx, retry[0], "failed", 0); !errors.Is(err, dispatch.ErrStaleClaim) {
+		t.Fatalf("store accepted false failure after prior uncertainty: %v", err)
+	}
+	if err := store.Complete(ctx, retry[0], "uncertain", 0); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM notification_outbox WHERE id=$1`, id).Scan(&status); err != nil || status != "uncertain" {
+		t.Fatalf("truthful terminal state lost: %s %v", status, err)
+	}
+}
+
+func TestReducedBudgetFinalizationRollsBackOnAuditFailure(t *testing.T) {
+	_, pool, id := fixture(t)
+	ctx := context.Background()
+	store := NewDedup(pool, 3)
+	claims, err := store.Claim(ctx, 1, 30*time.Second)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("claim: %+v %v", claims, err)
+	}
+	if err := store.MarkDispatchStarted(ctx, claims[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ambiguous(ctx, claims[0], time.Second, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TABLE notification_audit`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDedup(pool, 1).Claim(ctx, 1, 30*time.Second); err == nil {
+		t.Fatal("budget finalization committed without audit")
+	}
+	var completed *time.Time
+	if err := pool.QueryRow(ctx, `SELECT completed_at FROM notification_outbox WHERE id=$1`, id).Scan(&completed); err != nil || completed != nil {
+		t.Fatalf("unaudited finalization persisted: completed=%v err=%v", completed, err)
+	}
+}
+
+func TestBudgetFinalizationQueryFailureIsNotHidden(t *testing.T) {
+	_, pool, _ := fixture(t)
+	ctx := context.Background()
+	// The preceding lease-expiry query does not use accepted_at; the budget
+	// query does. This verifies a broken migration never silently claims work.
+	if _, err := pool.Exec(ctx, `ALTER TABLE notification_outbox DROP COLUMN accepted_at`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDedup(pool, 3).Claim(ctx, 1, 30*time.Second); err == nil {
+		t.Fatal("broken budget query was ignored")
 	}
 }
 

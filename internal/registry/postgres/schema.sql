@@ -98,6 +98,9 @@ ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS telegram_message_id big
 -- be replayed using a newly generated MTProto identity.
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS telegram_random_id bigint;
 ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS telegram_transport text NOT NULL DEFAULT 'bot_api';
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS delivery_uncertain boolean NOT NULL DEFAULT false;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS dispatch_chat_id text;
+ALTER TABLE notification_outbox ADD COLUMN IF NOT EXISTS dispatch_chat_type text;
 ALTER TABLE notification_outbox DROP CONSTRAINT IF EXISTS notification_outbox_telegram_transport_check;
 ALTER TABLE notification_outbox ADD CONSTRAINT notification_outbox_telegram_transport_check
     CHECK (telegram_transport IN ('bot_api', 'mtproto'));

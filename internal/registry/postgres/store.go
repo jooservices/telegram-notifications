@@ -94,9 +94,9 @@ func (s *Store) BeginRotation(ctx context.Context, id string) (int64, error) {
 
 func (s *Store) ActivateRotation(ctx context.Context, id string, version int64, identity registry.BotIdentity, sealed []byte) (registry.Bot, error) {
 	var bot registry.Bot
-	err := s.pool.QueryRow(ctx, `UPDATE telegram_bots SET telegram_id = $3, username = $4,
+	err := s.pool.QueryRow(ctx, `UPDATE telegram_bots SET username = $4,
 		token_ciphertext = $5, status = 'active', updated_at = now()
-		WHERE id = $1 AND version = $2 AND status = 'disabled'
+		WHERE id = $1 AND version = $2 AND status = 'disabled' AND telegram_id = $3
 		RETURNING id::text, telegram_id, username, status, version`,
 		id, version, identity.TelegramID, identity.Username, sealed).
 		Scan(&bot.ID, &bot.TelegramID, &bot.Username, &bot.Status, &bot.Version)

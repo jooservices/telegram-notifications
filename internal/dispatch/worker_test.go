@@ -155,3 +155,12 @@ func TestWorkerSchedulesOnlyAmbiguousMTProtoResult(t *testing.T) {
 		t.Fatalf("ambiguous state persistence failure hidden: count=%d err=%v", count, err)
 	}
 }
+
+func TestDefiniteRejectionOfRetryCannotEraseEarlierUncertainty(t *testing.T) {
+	store := &fakeStore{claims: []Claim{{ID: "one", RandomID: 123, WasUncertain: true}}, ready: true}
+	gateway := &fakeGateway{err: ErrDefiniteFailure}
+	worker := New(store, gateway, time.Second, 1, Policy{MaxSendAttempts: 3, RetryAmbiguous: true})
+	if count, err := worker.RunOnce(context.Background()); count != 1 || err != nil || len(store.completed) != 1 || store.completed[0] != "uncertain" {
+		t.Fatalf("rejected retry falsely failed earlier uncertain send: count=%d err=%v results=%v", count, err, store.completed)
+	}
+}
