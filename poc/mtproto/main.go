@@ -19,9 +19,10 @@ import (
 )
 
 type attemptRecord struct {
-	At       time.Time `json:"at"`
-	RandomID int64     `json:"random_id"`
-	Outcome  string    `json:"outcome"`
+	At        time.Time `json:"at"`
+	RandomID  int64     `json:"random_id"`
+	Outcome   string    `json:"outcome"`
+	MessageID int       `json:"message_id,omitempty"`
 }
 
 func main() {
@@ -83,7 +84,7 @@ func run(phase, dir, sessionDir string, cancelAfter time.Duration, dropResult, l
 		sendCtx, stop = context.WithTimeout(ctx, cancelAfter)
 		defer stop()
 	}
-	_, sendErr := client.API().MessagesSendMessage(sendCtx, &tg.MessagesSendMessageRequest{
+	updates, sendErr := client.API().MessagesSendMessage(sendCtx, &tg.MessagesSendMessageRequest{
 		Peer: peer.InputPeer(), Message: message, RandomID: state.RandomID,
 	})
 	outcome := "acknowledged"
@@ -95,7 +96,11 @@ func run(phase, dir, sessionDir string, cancelAfter time.Duration, dropResult, l
 	} else if dropResult {
 		outcome = "simulated_response_loss"
 	}
-	if err := appendAttempt(dir, attemptRecord{At: time.Now().UTC(), RandomID: state.RandomID, Outcome: outcome}); err != nil {
+	attempt := attemptRecord{At: time.Now().UTC(), RandomID: state.RandomID, Outcome: outcome}
+	if sendErr == nil {
+		attempt.MessageID, _ = messageIDFromUpdates(updates, state.RandomID)
+	}
+	if err := appendAttempt(dir, attempt); err != nil {
 		return err
 	}
 	fmt.Printf("attempt recorded: random_id=%d outcome=%s\n", state.RandomID, outcome)
