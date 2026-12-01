@@ -12,10 +12,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/telegram-notifications/internal/config"
 	"github.com/jooservices/telegram-notifications/internal/dispatch"
+	"github.com/jooservices/telegram-notifications/internal/dispatch/mtproto"
 	dispatchdb "github.com/jooservices/telegram-notifications/internal/dispatch/postgres"
-	"github.com/jooservices/telegram-notifications/internal/dispatch/telegram"
 	"github.com/jooservices/telegram-notifications/internal/registry"
 )
+
+var newMTProtoClient = mtproto.New
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -32,13 +34,22 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	transport, err := config.LoadMTProtoWorker()
+	if err != nil {
+		return err
+	}
 	pool, err := pgxpool.New(ctx, settings.DatabaseURL)
 	if err != nil {
 		return errors.New("invalid PostgreSQL connection settings")
 	}
 	defer pool.Close()
-	worker := dispatch.New(dispatchdb.New(pool), telegram.New("https://api.telegram.org", registry.NewAESBox(settings.RegistryKey)), 30*time.Second, 1,
-		dispatch.Policy{BotInterval: settings.BotMinInterval, DestinationInterval: settings.DestinationMinInterval, MaxSendAttempts: settings.MaxSendAttempts})
+	telegram, err := newMTProtoClient(transport.AppID, transport.AppHash, transport.SessionRoot, registry.NewAESBox(settings.RegistryKey))
+	if err != nil {
+		return err
+	}
+	worker := dispatch.New(dispatchdb.NewDedup(pool, settings.MaxSendAttempts), telegram, 30*time.Second, 1,
+		dispatch.Policy{BotInterval: settings.BotMinInterval, DestinationInterval: settings.DestinationMinInterval,
+			MaxSendAttempts: settings.MaxSendAttempts, RetryAmbiguous: true})
 	count, err := worker.RunOnce(ctx)
 	if err == nil {
 		log.Printf("processed %d notification", count)

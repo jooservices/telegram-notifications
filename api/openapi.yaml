@@ -542,7 +542,7 @@ components:
         status:
           type: string
           enum: [accepted, processing, delivered, failed, uncertain]
-          description: Uncertain means a send may have reached Telegram; automatic retry is disabled pending deduplication proof.
+          description: Uncertain means a send may have reached Telegram. An MTProto worker retries with the persisted random_id until delivery is acknowledged or its configured attempt limit is reached. Legacy Bot API uncertainty remains terminal and is never replayed through MTProto.
         accepted_at:
           type: string
           format: date-time

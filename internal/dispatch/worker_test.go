@@ -16,6 +16,7 @@ type fakeStore struct {
 	ready       bool
 	retryErr    error
 	retries     int
+	ambiguous   int
 	started     int
 	completed   []string
 	messageIDs  []int64
@@ -36,6 +37,10 @@ func (s *fakeStore) Reserve(_ context.Context, _ Claim, _, _ time.Duration) (boo
 }
 func (s *fakeStore) RetryAfter(_ context.Context, _ Claim, _ time.Duration, _ int) error {
 	s.retries++
+	return s.retryErr
+}
+func (s *fakeStore) Ambiguous(_ context.Context, _ Claim, _ time.Duration, _ int) error {
+	s.ambiguous++
 	return s.retryErr
 }
 func (s *fakeStore) Complete(_ context.Context, _ Claim, status string, messageID int64) error {
@@ -129,5 +134,33 @@ func TestWorkerDefersPacedClaimAndSchedulesRateLimit(t *testing.T) {
 	store.retryErr = problem
 	if count, err := worker.RunOnce(context.Background()); count != 1 || !errors.Is(err, problem) {
 		t.Fatalf("retry persistence failure hidden: %d %v", count, err)
+	}
+}
+
+func TestWorkerSchedulesOnlyAmbiguousMTProtoResult(t *testing.T) {
+	store := &fakeStore{claims: []Claim{{ID: "one", RandomID: 123}}, ready: true}
+	gateway := &fakeGateway{err: errors.New("connection lost")}
+	worker := New(store, gateway, time.Second, 1, Policy{MaxSendAttempts: 3, RetryAmbiguous: true})
+	if count, err := worker.RunOnce(context.Background()); count != 1 || err != nil || store.ambiguous != 1 || len(store.completed) != 0 {
+		t.Fatalf("ambiguous result was not scheduled: count=%d err=%v store=%+v", count, err, store)
+	}
+	gateway.err = ErrDefiniteFailure
+	if count, err := worker.RunOnce(context.Background()); count != 1 || err != nil || store.ambiguous != 1 || len(store.completed) != 1 || store.completed[0] != "failed" {
+		t.Fatalf("definite failure was retried: count=%d err=%v store=%+v", count, err, store)
+	}
+	problem := errors.New("database unavailable")
+	gateway.err = errors.New("connection lost")
+	store.retryErr = problem
+	if count, err := worker.RunOnce(context.Background()); count != 1 || !errors.Is(err, problem) {
+		t.Fatalf("ambiguous state persistence failure hidden: count=%d err=%v", count, err)
+	}
+}
+
+func TestDefiniteRejectionOfRetryCannotEraseEarlierUncertainty(t *testing.T) {
+	store := &fakeStore{claims: []Claim{{ID: "one", RandomID: 123, WasUncertain: true}}, ready: true}
+	gateway := &fakeGateway{err: ErrDefiniteFailure}
+	worker := New(store, gateway, time.Second, 1, Policy{MaxSendAttempts: 3, RetryAmbiguous: true})
+	if count, err := worker.RunOnce(context.Background()); count != 1 || err != nil || len(store.completed) != 1 || store.completed[0] != "uncertain" {
+		t.Fatalf("rejected retry falsely failed earlier uncertain send: count=%d err=%v results=%v", count, err, store.completed)
 	}
 }

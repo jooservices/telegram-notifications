@@ -10,11 +10,21 @@ import (
 	"github.com/jooservices/telegram-notifications/internal/dispatch"
 )
 
-type Store struct{ pool *pgxpool.Pool }
+type Store struct {
+	pool        *pgxpool.Pool
+	dedup       bool
+	maxAttempts int
+}
 
 var _ dispatch.Store = (*Store)(nil)
 
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+
+// NewDedup enables reclaiming ambiguous work only after an MTProto transport
+// with Telegram random_id deduplication has been configured.
+func NewDedup(pool *pgxpool.Pool, maxAttempts int) *Store {
+	return &Store{pool: pool, dedup: true, maxAttempts: maxAttempts}
+}
 
 func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]dispatch.Claim, error) {
 	if limit < 1 || limit > 100 || lease <= 0 || lease > 5*time.Minute {
@@ -27,7 +37,7 @@ func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]di
 	defer func() { _ = tx.Rollback(ctx) }()
 	// A send may already have reached Telegram. Expired dispatched work is
 	// visible as uncertain and must never be reclaimed without dedup proof.
-	expiredIDs, err := expireDispatched(ctx, tx)
+	expiredIDs, err := expireDispatched(ctx, tx, s.dedup, s.maxAttempts)
 	if err != nil {
 		return nil, err
 	}
@@ -36,14 +46,25 @@ func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]di
 			return nil, err
 		}
 	}
-	claims, err := claimDue(ctx, tx, limit, lease)
+	if s.dedup {
+		exhaustedIDs, err := expireUncertainExhausted(ctx, tx, s.maxAttempts)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range exhaustedIDs {
+			if err := audit(ctx, tx, id, "uncertain_exhausted"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	claims, err := claimDue(ctx, tx, limit, lease, s.dedup, s.maxAttempts)
 	if err != nil {
 		return nil, err
 	}
 	for index := range claims {
-		if err := tx.QueryRow(ctx, `SELECT d.chat_id,b.token_ciphertext,b.id::text FROM telegram_destinations d
+		if err := tx.QueryRow(ctx, `SELECT b.token_ciphertext,b.id::text FROM telegram_destinations d
 			JOIN telegram_bots b ON b.id=d.bot_id WHERE d.id=$1`, claims[index].DestinationID).
-			Scan(&claims[index].ChatID, &claims[index].BotSecret, &claims[index].BotID); err != nil {
+			Scan(&claims[index].BotSecret, &claims[index].BotID); err != nil {
 			return nil, err
 		}
 		if err := audit(ctx, tx, claims[index].ID, "claimed"); err != nil {
@@ -53,34 +74,64 @@ func (s *Store) Claim(ctx context.Context, limit int, lease time.Duration) ([]di
 	return claims, tx.Commit(ctx)
 }
 
-func expireDispatched(ctx context.Context, tx pgx.Tx) ([]string, error) {
+func expireDispatched(ctx context.Context, tx pgx.Tx, dedup bool, maxAttempts int) ([]string, error) {
 	rows, err := tx.Query(ctx, `WITH due AS (
 		SELECT id FROM notification_outbox WHERE status='processing'
 		AND lease_until<=now() AND dispatch_started_at IS NOT NULL
+		AND ($1::boolean OR telegram_transport='bot_api')
 		ORDER BY lease_until,id FOR UPDATE SKIP LOCKED LIMIT 100)
-		UPDATE notification_outbox o SET status='uncertain',completed_at=now(),
-		lease_token=NULL,lease_until=NULL FROM due WHERE o.id=due.id RETURNING o.id::text`)
+		UPDATE notification_outbox o SET status='uncertain',
+		delivery_uncertain=CASE WHEN o.telegram_transport='mtproto' THEN true ELSE o.delivery_uncertain END,
+		completed_at=CASE WHEN $1::boolean AND o.telegram_transport='mtproto'
+			AND o.telegram_random_id IS NOT NULL AND o.send_attempt_count<$2 THEN NULL ELSE now() END,
+		next_attempt_at=clock_timestamp()+interval '1 second',
+		lease_token=NULL,lease_until=NULL FROM due WHERE o.id=due.id RETURNING o.id::text`, dedup, maxAttempts)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-func claimDue(ctx context.Context, tx pgx.Tx, limit int, lease time.Duration) ([]dispatch.Claim, error) {
+func expireUncertainExhausted(ctx context.Context, tx pgx.Tx, maxAttempts int) ([]string, error) {
 	rows, err := tx.Query(ctx, `WITH due AS (
-		SELECT id FROM notification_outbox WHERE (status='accepted' AND next_attempt_at<=clock_timestamp())
-		OR (status='processing' AND lease_until<=now() AND dispatch_started_at IS NULL)
+		SELECT id FROM notification_outbox WHERE status='uncertain' AND completed_at IS NULL
+		AND telegram_transport='mtproto' AND send_attempt_count >= $1
+		ORDER BY accepted_at,id FOR UPDATE SKIP LOCKED LIMIT 100)
+		UPDATE notification_outbox o SET completed_at=clock_timestamp()
+		FROM due WHERE o.id=due.id RETURNING o.id::text`, maxAttempts)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func claimDue(ctx context.Context, tx pgx.Tx, limit int, lease time.Duration, dedup bool, maxAttempts int) ([]dispatch.Claim, error) {
+	rows, err := tx.Query(ctx, `WITH due AS (
+		SELECT id FROM notification_outbox WHERE
+		(status='accepted' AND next_attempt_at<=clock_timestamp()
+			AND ($3::boolean OR telegram_transport='bot_api'))
+		OR (status='uncertain' AND $3::boolean AND telegram_transport='mtproto'
+			AND telegram_random_id IS NOT NULL AND completed_at IS NULL
+			AND send_attempt_count < $4 AND next_attempt_at<=clock_timestamp())
+		OR (status='processing' AND lease_until<=now() AND dispatch_started_at IS NULL
+			AND ($3::boolean OR telegram_transport='bot_api'))
 		ORDER BY accepted_at,id FOR UPDATE SKIP LOCKED LIMIT $1)
 		UPDATE notification_outbox o SET status='processing',lease_token=gen_random_uuid(),
-		lease_until=now()+($2::double precision * interval '1 second'),attempt_count=attempt_count+1
-		FROM due WHERE o.id=due.id
-		RETURNING o.id::text,o.lease_token::text,o.text,o.destination_id,o.attempt_count,o.lease_until`, limit, lease.Seconds())
+		lease_until=now()+($2::double precision * interval '1 second'),attempt_count=attempt_count+1,
+		dispatch_started_at=NULL,
+		telegram_transport=CASE WHEN $3::boolean THEN 'mtproto' ELSE o.telegram_transport END,
+		telegram_random_id=COALESCE(o.telegram_random_id,
+			(('x' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 16))::bit(64)::bigint)),
+		dispatch_chat_id=COALESCE(o.dispatch_chat_id,d.chat_id),
+		dispatch_chat_type=COALESCE(o.dispatch_chat_type,d.chat_type)
+		FROM due,telegram_destinations d WHERE o.id=due.id AND d.id=o.destination_id
+		RETURNING o.id::text,o.lease_token::text,o.text,o.destination_id,o.attempt_count,o.lease_until,o.telegram_random_id,o.delivery_uncertain,o.dispatch_chat_id,o.dispatch_chat_type`, limit, lease.Seconds(), dedup, maxAttempts)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (dispatch.Claim, error) {
 		var claim dispatch.Claim
-		err := row.Scan(&claim.ID, &claim.Token, &claim.Text, &claim.DestinationID, &claim.Attempt, &claim.LeaseUntil)
+		err := row.Scan(&claim.ID, &claim.Token, &claim.Text, &claim.DestinationID, &claim.Attempt, &claim.LeaseUntil, &claim.RandomID, &claim.WasUncertain, &claim.ChatID, &claim.ChatType)
 		return claim, err
 	})
 }
@@ -126,8 +177,10 @@ func (s *Store) Reserve(ctx context.Context, claim dispatch.Claim, botInterval, 
 		if destinationNext.After(due) {
 			due = destinationNext
 		}
-		if _, err := tx.Exec(ctx, `UPDATE notification_outbox SET status='accepted',lease_token=NULL,
-			lease_until=NULL,next_attempt_at=$3 WHERE id=$1 AND lease_token=$2`, claim.ID, claim.Token, due); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE notification_outbox SET
+			status=CASE WHEN delivery_uncertain THEN 'uncertain' ELSE 'accepted' END,
+			lease_token=NULL,lease_until=NULL,next_attempt_at=$3
+			WHERE id=$1 AND lease_token=$2`, claim.ID, claim.Token, due); err != nil {
 			return false, err
 		}
 		if err := audit(ctx, tx, claim.ID, "paced"); err != nil {
@@ -183,10 +236,12 @@ func (s *Store) RetryAfter(ctx context.Context, claim dispatch.Claim, delay time
 	}
 	var attempts int
 	var due time.Time
+	var wasUncertain bool
 	err = tx.QueryRow(ctx, `SELECT send_attempt_count,clock_timestamp()+($3::double precision * interval '1 second')
+		,delivery_uncertain
 		FROM notification_outbox WHERE id=$1 AND lease_token=$2
 		AND status='processing' AND lease_until>clock_timestamp() AND dispatch_started_at IS NOT NULL
-		FOR UPDATE`, claim.ID, claim.Token, delay.Seconds()).Scan(&attempts, &due)
+		FOR UPDATE`, claim.ID, claim.Token, delay.Seconds()).Scan(&attempts, &due, &wasUncertain)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return dispatch.ErrStaleClaim
 	}
@@ -200,16 +255,62 @@ func (s *Store) RetryAfter(ctx context.Context, claim dispatch.Claim, delay time
 		}
 	}
 	status, action := "accepted", "retry_scheduled"
-	if attempts >= maxAttempts {
-		status, action = "failed", "retry_exhausted"
+	if wasUncertain {
+		status, action = "uncertain", "uncertain_retry_scheduled"
+	}
+	exhausted := attempts >= maxAttempts
+	if exhausted {
+		if wasUncertain {
+			status, action = "uncertain", "uncertain_exhausted"
+		} else {
+			status, action = "failed", "retry_exhausted"
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE notification_outbox SET status=$3,lease_token=NULL,lease_until=NULL,
-		dispatch_started_at=NULL,next_attempt_at=$4,completed_at=CASE WHEN $3='failed' THEN clock_timestamp() ELSE NULL END,
+		dispatch_started_at=NULL,next_attempt_at=$4,completed_at=CASE WHEN $5::boolean THEN clock_timestamp() ELSE NULL END,
 		failure_reason=CASE WHEN $3='failed' THEN 'rate_limit_exhausted' ELSE NULL END
-		WHERE id=$1 AND lease_token=$2`, claim.ID, claim.Token, status, due); err != nil {
+		WHERE id=$1 AND lease_token=$2`, claim.ID, claim.Token, status, due, exhausted); err != nil {
 		return err
 	}
 	if err := audit(ctx, tx, claim.ID, action); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// Ambiguous preserves the visible uncertain state while scheduling a retry
+// with the same random_id. Only a fenced MTProto claim may take this path.
+func (s *Store) Ambiguous(ctx context.Context, claim dispatch.Claim, delay time.Duration, maxAttempts int) error {
+	if !s.dedup || delay <= 0 || maxAttempts < 1 || maxAttempts > 20 {
+		return errors.New("ambiguous retry is not configured")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var id string
+	var exhausted bool
+	err = tx.QueryRow(ctx, `UPDATE notification_outbox SET status='uncertain',delivery_uncertain=true,
+		completed_at=CASE WHEN send_attempt_count >= $4 THEN clock_timestamp() ELSE NULL END,
+		next_attempt_at=clock_timestamp()+($3::double precision * interval '1 second'),
+		lease_token=NULL,lease_until=NULL
+		WHERE id=$1 AND lease_token=$2 AND status='processing'
+		AND lease_until>clock_timestamp() AND dispatch_started_at IS NOT NULL
+		AND telegram_transport='mtproto' AND telegram_random_id=$5
+		RETURNING id::text,completed_at IS NOT NULL`,
+		claim.ID, claim.Token, delay.Seconds(), maxAttempts, claim.RandomID).Scan(&id, &exhausted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return dispatch.ErrStaleClaim
+	}
+	if err != nil {
+		return err
+	}
+	action := "uncertain_retry_scheduled"
+	if exhausted {
+		action = "uncertain_exhausted"
+	}
+	if err := audit(ctx, tx, id, action); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -232,6 +333,7 @@ func (s *Store) Complete(ctx context.Context, claim dispatch.Claim, status strin
 		telegram_message_id=CASE WHEN $3='delivered' THEN $4::bigint ELSE NULL END
 		WHERE id=$1 AND lease_token=$2
 		AND status='processing' AND lease_until>now() AND dispatch_started_at IS NOT NULL
+		AND NOT ($3='failed' AND delivery_uncertain)
 		RETURNING id::text`, claim.ID, claim.Token, status, messageID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return dispatch.ErrStaleClaim

@@ -72,6 +72,34 @@ func TestRegistryMigrationUpDownAndReadiness(t *testing.T) {
 	}
 }
 
+func TestTokenRotationCannotChangeTelegramBotAccount(t *testing.T) {
+	store, _ := isolatedStore(t)
+	ctx := context.Background()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	original := registry.BotIdentity{TelegramID: 12345, Username: "first_bot"}
+	bot, err := store.CreateBot(ctx, original, []byte("old-encrypted-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := store.BeginRotation(ctx, bot.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := registry.BotIdentity{TelegramID: 98765, Username: "another_bot"}
+	if _, err := store.ActivateRotation(ctx, bot.ID, version, other, []byte("other-encrypted-token")); !errors.Is(err, registry.ErrChanged) {
+		t.Fatalf("cross-account token rotation accepted: %v", err)
+	}
+	current, err := store.GetBot(ctx, bot.ID)
+	if err != nil || current.TelegramID != original.TelegramID || current.Status != "disabled" {
+		t.Fatalf("unsafe rotation changed account or reactivated bot: %+v %v", current, err)
+	}
+	if _, err := store.ActivateRotation(ctx, bot.ID, version, registry.BotIdentity{TelegramID: 12345, Username: "renamed_bot"}, []byte("same-account-new-token")); err != nil {
+		t.Fatalf("same-account token rotation rejected: %v", err)
+	}
+}
+
 func TestOutboxMigrationPreservesExistingReceipt(t *testing.T) {
 	store, pool := isolatedStore(t)
 	ctx := context.Background()
