@@ -1,6 +1,18 @@
-.PHONY: build migrate fmtcheck vet test test-integration smoke coverage precheck verify
+.PHONY: web web-test e2e build migrate fmtcheck vet test test-integration smoke coverage precheck verify
 
-build:
+# The console is built first because it is embedded into the API binary.
+web:
+	rm -rf internal/webui/dist/assets internal/webui/dist/index.html
+	cd web && npm ci && npm run build
+
+web-test:
+	cd web && npm ci && npm run typecheck && npm run coverage
+
+e2e: build
+	@test -n "$$JOOTN_TEST_DATABASE_URL" || (echo 'JOOTN_TEST_DATABASE_URL is required' >&2; exit 1)
+	cd web && npx playwright test
+
+build: web
 	go build -o bin/telegram-notifications-api ./cmd/api
 	go build -o bin/telegram-notifications-migrate ./cmd/migrate
 	go build -o bin/telegram-notifications-worker ./cmd/worker
@@ -17,7 +29,7 @@ fmtcheck:
 vet:
 	go vet ./...
 
-test:
+test: web-test
 	go test ./...
 	python3 -m unittest discover -s tests -p 'test_*.py'
 
@@ -37,4 +49,4 @@ coverage:
 
 precheck: fmtcheck vet test
 
-verify: precheck test-integration smoke coverage
+verify: precheck test-integration smoke coverage e2e
