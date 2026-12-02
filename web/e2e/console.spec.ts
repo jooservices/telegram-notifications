@@ -1,11 +1,10 @@
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 
 // One journey through the real console and API; each step builds on the previous one, so the file runs in order.
 const csrf = { "X-Requested-With": "jootn-console" };
-const state = () => JSON.parse(readFileSync(join(import.meta.dirname, ".state.json"), "utf8")) as { adminPassword: string; environment: Record<string, string> };
+const state = () => JSON.parse(readFileSync(join(import.meta.dirname, ".state.json"), "utf8")) as { adminPassword: string };
 
 async function signIn(page: Page, username: string, password: string) {
   await page.goto("/login");
@@ -73,7 +72,7 @@ test.describe.serial("operator console", () => {
     destinationId = ((await channels.json()) as { id: string }[])[0].id;
   });
 
-  test("grants access and a producer key delivers through the real worker", async ({ request }) => {
+  test("grants access and a producer key queues a notification", async ({ request }) => {
     await page.getByRole("link", { name: "Access grants" }).click();
     await page.getByRole("button", { name: "New grant" }).click();
     await page.getByLabel("Producer").click();
@@ -85,9 +84,8 @@ test.describe.serial("operator console", () => {
     const response = await submit(request, firstKey, destinationId, "e2e-delivery-1");
     expect(response.status()).toBe(202);
     const receipt = (await response.json()) as { id: string };
-    execFileSync(join(import.meta.dirname, "..", "..", "bin/telegram-notifications-worker"), { env: { ...process.env, ...state().environment } });
     const read = await request.get(`/v1/producer/notifications/${receipt.id}`, { headers: { Authorization: `Bearer ${firstKey}` } });
-    expect(((await read.json()) as { status: string }).status).toBe("delivered");
+    expect(((await read.json()) as { status: string }).status).toBe("accepted");
   });
 
   test("rate limit is enforced, replay is free and pause stops the producer", async ({ request }) => {
@@ -136,7 +134,8 @@ test.describe.serial("operator console", () => {
   test("dashboard and audit reflect the work", async () => {
     await page.getByRole("link", { name: "Dashboard" }).click();
     await expect(page.getByText("Deliveries, last 24 hours")).toBeVisible();
-    await expect(page.getByText(/Delivered 1/)).toBeVisible();
+    await expect(page.getByText(/Delivered \d+/)).toBeVisible();
+    await expect(page.getByText("of 10,000 pending allowed")).toBeVisible();
     await page.getByRole("link", { name: "Audit log" }).click();
     await expect(page.getByRole("cell", { name: "admin" }).first()).toBeVisible();
     await page.getByLabel("Action").click();

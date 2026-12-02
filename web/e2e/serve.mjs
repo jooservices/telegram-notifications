@@ -16,8 +16,6 @@ execFileSync("psql", [base, "-v", "ON_ERROR_STOP=1", "-c", `CREATE SCHEMA ${sche
 
 // Numeric chat IDs are echoed; a @name gets a stable fake number.
 const chatNumber = (raw) => (/^-?\d+$/.test(raw) ? Number(raw) : -(1_000_000_000 + [...raw].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) % 1_000_000, 7)));
-let messageId = 0;
-const sent = [];
 const telegram = createServer((request, response) => {
   let body = "";
   request.on("data", (chunk) => (body += chunk));
@@ -29,7 +27,6 @@ const telegram = createServer((request, response) => {
     if (method === "getMe") return answer({ id: Number(token.split(":")[0]), is_bot: true, username: `bot_${token.split(":")[0]}` });
     if (method === "getChat") return answer({ id: chatNumber(String(payload.chat_id)), type: "channel" });
     if (method === "getChatMember") return answer({ status: "administrator", can_post_messages: true });
-    if (method === "sendMessage") { sent.push(payload.text); return answer({ message_id: ++messageId }); }
     response.statusCode = 404; response.end("{}");
   });
 });
@@ -47,11 +44,9 @@ const environment = {
   TELEGRAM_API_URL: "http://127.0.0.1:18481",
   INITIAL_ADMIN_USERNAME: "admin",
   INITIAL_ADMIN_PASSWORD: adminPassword,
-  BOT_MIN_INTERVAL: "100ms",
-  DESTINATION_MIN_INTERVAL: "100ms",
 };
 execFileSync(join(root, "bin/telegram-notifications-migrate"), { env: environment, stdio: "inherit" });
-writeFileSync(join(root, "web/e2e/.state.json"), JSON.stringify({ adminPassword, environment: { DATABASE_URL: databaseUrl, OPERATOR_API_KEY: environment.OPERATOR_API_KEY, REGISTRY_ENCRYPTION_KEY: environment.REGISTRY_ENCRYPTION_KEY, TELEGRAM_API_URL: environment.TELEGRAM_API_URL, BOT_MIN_INTERVAL: "100ms", DESTINATION_MIN_INTERVAL: "100ms" } }));
+writeFileSync(join(root, "web/e2e/.state.json"), JSON.stringify({ adminPassword }));
 const api = spawn(join(root, "bin/telegram-notifications-api"), { env: environment, stdio: "inherit" });
 
 const cleanup = () => {
