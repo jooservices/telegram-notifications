@@ -3,3 +3,7 @@ __pycache__/
 /bin/
 .env
 .env.*
+/internal/webui/dist/*
+!/internal/webui/dist/.gitkeep
+node_modules/
+/web/coverage/

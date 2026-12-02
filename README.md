@@ -1,11 +1,11 @@
 # Telegram notifications
 
-A shared outbound Telegram notification service for JOOservices producer projects. The current increment exposes health checks, a secure bot and destination registry, producer grants, durable idempotent text submission, receipt lookup, bounded Telegram delivery with shared pacing, operator delivery history, a supervised worker loop, and scheduled retention cleanup. Each worker invocation processes one bounded batch; the packaged loop and systemd template invoke it repeatedly.
+A shared outbound Telegram notification service for JOOservices producer projects. It includes a signed-in operator console (served by the API itself) for producer keys, bots, channels, grants and rate limits. The current increment exposes health checks, a secure bot and destination registry, producer grants, durable idempotent text submission, receipt lookup, bounded Telegram delivery with shared pacing, operator delivery history, a supervised worker loop, and scheduled retention cleanup. Each worker invocation processes one bounded batch; the packaged loop and systemd template invoke it repeatedly.
 
 - [Business Requirements](https://jooservices.atlassian.net/wiki/pages/viewpage.action?pageId=22578074)
 - [MVP decision record](docs/decisions/0001-mvp-scope.md)
 - [API contract](api/openapi.yaml)
-- [Local development](docs/development.md)
+- [Local development and console](docs/development.md)
 - [Operating and recovery runbook](docs/operations.md)
 - [Isolated Docker pilot evidence](docs/pilot-jootn-16.md)
 - [Confluence project home](https://jooservices.atlassian.net/wiki/pages/viewpage.action?pageId=22709320)

@@ -29,7 +29,11 @@ func (s *Store) Ping(ctx context.Context) error {
 		AND to_regclass('notification_grants') IS NOT NULL
 		AND to_regclass('notification_audit') IS NOT NULL
 		AND to_regclass('notification_outbox') IS NOT NULL
-		AND to_regclass('notification_rate_limits') IS NOT NULL`).Scan(&ready); err != nil {
+		AND to_regclass('notification_rate_limits') IS NOT NULL
+		AND to_regclass('producer_keys') IS NOT NULL
+		AND to_regclass('producer_limit_defaults') IS NOT NULL
+		AND to_regclass('console_users') IS NOT NULL
+		AND to_regclass('console_sessions') IS NOT NULL`).Scan(&ready); err != nil {
 		return err
 	}
 	if !ready {
@@ -128,10 +132,10 @@ func (s *Store) DisableBot(ctx context.Context, id string) (registry.Bot, error)
 
 func (s *Store) CreateDestination(ctx context.Context, botID string, version int64, chat registry.ChatIdentity) (registry.Destination, error) {
 	var destination registry.Destination
-	err := s.pool.QueryRow(ctx, `INSERT INTO telegram_destinations (bot_id, chat_id, chat_type, status)
-		SELECT id, $3, $4, 'active' FROM telegram_bots WHERE id = $1 AND version = $2 AND status = 'active' FOR SHARE
-		RETURNING id::text, bot_id::text, chat_id, chat_type, status, version`, botID, version, chat.ChatID, chat.Type).
-		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version)
+	err := s.pool.QueryRow(ctx, `INSERT INTO telegram_destinations (bot_id, chat_id, chat_type, status, label)
+		SELECT id, $3, $4, 'active', nullif($5, '') FROM telegram_bots WHERE id = $1 AND version = $2 AND status = 'active' FOR SHARE
+		RETURNING id::text, bot_id::text, chat_id, chat_type, status, version, coalesce(label, '')`, botID, version, chat.ChatID, chat.Type, chat.Name).
+		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version, &destination.Name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return registry.Destination{}, registry.ErrChanged
 	}
@@ -140,9 +144,9 @@ func (s *Store) CreateDestination(ctx context.Context, botID string, version int
 
 func (s *Store) GetDestination(ctx context.Context, id string) (registry.Destination, error) {
 	var destination registry.Destination
-	err := s.pool.QueryRow(ctx, `SELECT id::text, bot_id::text, chat_id, chat_type, status, version
+	err := s.pool.QueryRow(ctx, `SELECT id::text, bot_id::text, chat_id, chat_type, status, version, coalesce(label, '')
 		FROM telegram_destinations WHERE id = $1`, id).
-		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version)
+		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version, &destination.Name)
 	return destination, classify(err)
 }
 
@@ -150,8 +154,8 @@ func (s *Store) BeginDestinationValidation(ctx context.Context, id string) (regi
 	var destination registry.Destination
 	err := s.pool.QueryRow(ctx, `UPDATE telegram_destinations SET status = 'disabled',
 		version = version + 1, updated_at = now() WHERE id = $1
-		RETURNING id::text, bot_id::text, chat_id, chat_type, status, version`, id).
-		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version)
+		RETURNING id::text, bot_id::text, chat_id, chat_type, status, version, coalesce(label, '')`, id).
+		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version, &destination.Name)
 	return destination, classify(err)
 }
 
@@ -160,8 +164,8 @@ func (s *Store) ActivateDestination(ctx context.Context, id string, destinationV
 	err := s.pool.QueryRow(ctx, `UPDATE telegram_destinations AS d SET chat_id = $4, chat_type = $5,
 		status = 'active', updated_at = now() FROM telegram_bots AS b
 		WHERE d.id = $1 AND d.version = $2 AND d.bot_id = b.id AND b.version = $3 AND b.status = 'active'
-		RETURNING d.id::text, d.bot_id::text, d.chat_id, d.chat_type, d.status, d.version`, id, destinationVersion, botVersion, chat.ChatID, chat.Type).
-		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version)
+		RETURNING d.id::text, d.bot_id::text, d.chat_id, d.chat_type, d.status, d.version, coalesce(d.label, '')`, id, destinationVersion, botVersion, chat.ChatID, chat.Type).
+		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version, &destination.Name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return registry.Destination{}, registry.ErrChanged
 	}
@@ -171,8 +175,8 @@ func (s *Store) ActivateDestination(ctx context.Context, id string, destinationV
 func (s *Store) DisableDestination(ctx context.Context, id string) (registry.Destination, error) {
 	var destination registry.Destination
 	err := s.pool.QueryRow(ctx, `UPDATE telegram_destinations SET status = 'disabled', version = version + 1, updated_at = now()
-		WHERE id = $1 RETURNING id::text, bot_id::text, chat_id, chat_type, status, version`, id).
-		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version)
+		WHERE id = $1 RETURNING id::text, bot_id::text, chat_id, chat_type, status, version, coalesce(label, '')`, id).
+		Scan(&destination.ID, &destination.BotID, &destination.ChatID, &destination.Type, &destination.Status, &destination.Version, &destination.Name)
 	return destination, classify(err)
 }
 
@@ -185,4 +189,43 @@ func classify(err error) error {
 		return registry.ErrDuplicate
 	}
 	return err
+}
+
+const listLimit = 500
+
+func (s *Store) ListBots(ctx context.Context) ([]registry.Bot, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id::text, telegram_id, username, status, version
+		FROM telegram_bots ORDER BY username LIMIT $1`, listLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	bots := make([]registry.Bot, 0)
+	for rows.Next() {
+		var bot registry.Bot
+		if err := rows.Scan(&bot.ID, &bot.TelegramID, &bot.Username, &bot.Status, &bot.Version); err != nil {
+			return nil, err
+		}
+		bots = append(bots, bot)
+	}
+	return bots, rows.Err()
+}
+
+func (s *Store) ListDestinations(ctx context.Context) ([]registry.Destination, error) {
+	rows, err := s.pool.Query(ctx, `SELECT d.id::text, d.bot_id::text, d.chat_id, d.chat_type, d.status, d.version,
+		coalesce(d.label, ''), b.username FROM telegram_destinations d JOIN telegram_bots b ON b.id = d.bot_id
+		ORDER BY coalesce(d.label, d.chat_id), d.id LIMIT $1`, listLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	destinations := make([]registry.Destination, 0)
+	for rows.Next() {
+		var d registry.Destination
+		if err := rows.Scan(&d.ID, &d.BotID, &d.ChatID, &d.Type, &d.Status, &d.Version, &d.Name, &d.BotUsername); err != nil {
+			return nil, err
+		}
+		destinations = append(destinations, d)
+	}
+	return destinations, rows.Err()
 }

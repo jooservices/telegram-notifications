@@ -190,7 +190,7 @@ func TestProducerStoreClosedPoolErrors(t *testing.T) {
 			_, err := store.Receipt(ctx, [32]byte{1}, "00000000-0000-0000-0000-000000000000")
 			return err
 		},
-		func() error { _, err := store.Audit(ctx, 10); return err },
+		func() error { _, err := store.AuditByAction(ctx, 10, ""); return err },
 	}
 	for _, check := range checks {
 		if err := check(); err == nil {
@@ -396,7 +396,7 @@ func TestProducerStoreRejectsMissingOutboxAndBadAuditRow(t *testing.T) {
 		'grant'::text AS target_type,gen_random_uuid() AS target_id,'granted'::text AS action,now() AS occurred_at`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Audit(ctx, 10); err == nil {
+	if _, err := store.AuditByAction(ctx, 10, ""); err == nil {
 		t.Fatal("invalid audit row accepted")
 	}
 }

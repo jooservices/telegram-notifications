@@ -9,6 +9,7 @@ import (
 )
 
 type fakeStore struct {
+	Store
 	createdHash [32]byte
 	actor       string
 	createErr   error
@@ -40,7 +41,7 @@ func (f *fakeStore) Revoke(_ context.Context, _, actor string) (Grant, error) {
 	f.actor = actor
 	return Grant{Status: "revoked"}, nil
 }
-func (f *fakeStore) Audit(context.Context, int) ([]Audit, error) {
+func (f *fakeStore) AuditByAction(context.Context, int, string) ([]Audit, error) {
 	return []Audit{{Action: "granted"}}, nil
 }
 func (f *fakeStore) Submit(_ context.Context, request Submission) (Receipt, error) {
@@ -106,10 +107,10 @@ func TestProducerServiceIssuesKeyOnceAndDelegatesSafely(t *testing.T) {
 	if value, _ := service.Revoke(context.Background(), "grant"); value.Status != "revoked" {
 		t.Fatal("revoke failed")
 	}
-	if _, err := service.Audit(context.Background(), 0); !errors.Is(err, ErrInvalid) {
+	if _, err := service.AuditFiltered(context.Background(), 0, ""); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("invalid audit limit: %v", err)
 	}
-	if value, err := service.Audit(context.Background(), 10); err != nil || len(value) != 1 {
+	if value, err := service.AuditFiltered(context.Background(), 10, ""); err != nil || len(value) != 1 {
 		t.Fatalf("audit failed: %v", err)
 	}
 	if _, err := service.Submit(context.Background(), "", "dest", "hello", "request-001"); !errors.Is(err, ErrUnauthenticated) {

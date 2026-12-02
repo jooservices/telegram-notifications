@@ -1,0 +1,199 @@
+//go:build integration
+
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/telegram-notifications/internal/console"
+	registrydb "github.com/jooservices/telegram-notifications/internal/registry/postgres"
+)
+
+func isolated(t *testing.T) (*Store, *pgxpool.Pool) {
+	t.Helper()
+	dsn := os.Getenv("JOOTN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Fatal("JOOTN_TEST_DATABASE_URL is required")
+	}
+	admin, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	schema := fmt.Sprintf("jootn_console_%d", time.Now().UnixNano())
+	quoted := pgx.Identifier{schema}.Sanitize()
+	if _, err := admin.Exec(context.Background(), "CREATE SCHEMA "+quoted); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = admin.Exec(context.Background(), "DROP SCHEMA "+quoted+" CASCADE") })
+	settings, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err := pgxpool.NewWithConfig(context.Background(), settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := registrydb.New(pool).Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return New(pool), pool
+}
+
+func TestUsersFailuresLockAndSessions(t *testing.T) {
+	store, pool := isolated(t)
+	ctx := context.Background()
+	if _, err := store.AccountByName(ctx, "admin"); !errors.Is(err, console.ErrNotFound) {
+		t.Fatalf("unknown user: %v", err)
+	}
+	user, err := store.CreateUser(ctx, "admin", "hash-1")
+	if err != nil || user.Username != "admin" {
+		t.Fatalf("create: %+v %v", user, err)
+	}
+	if _, err := store.CreateUser(ctx, "admin", "hash-2"); !errors.Is(err, console.ErrDuplicate) {
+		t.Fatalf("duplicate user: %v", err)
+	}
+	if _, err := store.CreateUser(ctx, "Bad Name", "hash"); err == nil {
+		t.Fatal("database accepted a malformed username")
+	}
+	if count, err := store.CountUsers(ctx); err != nil || count != 1 {
+		t.Fatalf("count: %d %v", count, err)
+	}
+	for i := 1; i < console.MaxFailures; i++ {
+		if err := store.RecordFailure(ctx, user.ID); err != nil {
+			t.Fatal(err)
+		}
+		if account, _ := store.AccountByName(ctx, "admin"); account.LockedFor != 0 {
+			t.Fatalf("locked after %d failures", i)
+		}
+	}
+	if err := store.RecordFailure(ctx, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.AccountByName(ctx, "admin")
+	if err != nil || account.LockedFor < 1 || account.LockedFor > console.LockSeconds || account.PasswordHash != "hash-1" {
+		t.Fatalf("lock: %+v %v", account, err)
+	}
+	if err := store.ClearFailures(ctx, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if account, _ = store.AccountByName(ctx, "admin"); account.LockedFor != 0 {
+		t.Fatal("lock survived a successful sign-in")
+	}
+	first, second := [32]byte{1}, [32]byte{2}
+	if err := store.CreateSession(ctx, user.ID, first, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession(ctx, user.ID, second, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.SessionUser(ctx, first, time.Hour); err != nil || got.Username != "admin" || got.ID != user.ID {
+		t.Fatalf("session user: %+v %v", got, err)
+	}
+	if _, err := store.SessionUser(ctx, [32]byte{9}, time.Hour); !errors.Is(err, console.ErrNotFound) {
+		t.Fatalf("unknown session: %v", err)
+	}
+	var before, after time.Time
+	_ = pool.QueryRow(ctx, `SELECT expires_at FROM console_sessions WHERE token_hash=$1`, first[:]).Scan(&before)
+	if _, err := store.SessionUser(ctx, first, 5*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	_ = pool.QueryRow(ctx, `SELECT expires_at FROM console_sessions WHERE token_hash=$1`, first[:]).Scan(&after)
+	if !after.After(before) {
+		t.Fatal("using a session did not extend it")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE console_sessions SET expires_at=now()-interval '1 second' WHERE token_hash=$1`, second[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SessionUser(ctx, second, time.Hour); !errors.Is(err, console.ErrNotFound) {
+		t.Fatalf("expired session accepted: %v", err)
+	}
+	third := [32]byte{3}
+	if err := store.CreateSession(ctx, user.ID, third, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	var expired int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM console_sessions WHERE token_hash=$1`, second[:]).Scan(&expired)
+	if expired != 0 {
+		t.Fatal("expired session was not removed")
+	}
+	if err := store.SetPassword(ctx, user.ID, "hash-new", first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SessionUser(ctx, third, time.Hour); !errors.Is(err, console.ErrNotFound) {
+		t.Fatalf("other session survived a password change: %v", err)
+	}
+	if _, err := store.SessionUser(ctx, first, time.Hour); err != nil {
+		t.Fatalf("kept session ended: %v", err)
+	}
+	if err := store.DeleteSession(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SessionUser(ctx, first, time.Hour); !errors.Is(err, console.ErrNotFound) {
+		t.Fatalf("deleted session accepted: %v", err)
+	}
+}
+
+func TestStoreFailures(t *testing.T) {
+	store, pool := isolated(t)
+	ctx := context.Background()
+	user, _ := store.CreateUser(ctx, "admin", "hash")
+	if _, err := pool.Exec(ctx, `DROP TABLE console_sessions`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession(ctx, user.ID, [32]byte{1}, time.Hour); err == nil {
+		t.Fatal("session created without its table")
+	}
+	if err := store.SetPassword(ctx, user.ID, "new", [32]byte{1}); err == nil {
+		t.Fatal("password changed although sessions could not be ended")
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE console_users RENAME COLUMN password_hash TO secret`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetPassword(ctx, user.ID, "new", [32]byte{1}); err == nil {
+		t.Fatal("password changed in a broken user table")
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE console_users RENAME COLUMN secret TO password_hash`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TABLE console_sessions (token_hash bytea PRIMARY KEY, user_id uuid, created_at timestamptz DEFAULT now(), expires_at timestamptz NOT NULL CHECK (expires_at < now()))`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession(ctx, user.ID, [32]byte{1}, time.Hour); err == nil {
+		t.Fatal("insert failure ignored")
+	}
+	pool.Close()
+	if _, err := store.AccountByName(ctx, "admin"); err == nil {
+		t.Fatal("closed pool: account")
+	}
+	if _, err := store.CountUsers(ctx); err == nil {
+		t.Fatal("closed pool: count")
+	}
+	if _, err := store.CreateUser(ctx, "other", "h"); err == nil || errors.Is(err, console.ErrDuplicate) {
+		t.Fatalf("closed pool: create %v", err)
+	}
+	if err := store.RecordFailure(ctx, user.ID); err == nil {
+		t.Fatal("closed pool: failure")
+	}
+	if err := store.ClearFailures(ctx, user.ID); err == nil {
+		t.Fatal("closed pool: clear")
+	}
+	if _, err := store.SessionUser(ctx, [32]byte{1}, time.Hour); err == nil || errors.Is(err, console.ErrNotFound) {
+		t.Fatalf("closed pool: session %v", err)
+	}
+	if err := store.DeleteSession(ctx, [32]byte{1}); err == nil {
+		t.Fatal("closed pool: delete")
+	}
+	if err := store.SetPassword(ctx, user.ID, "x", [32]byte{1}); err == nil {
+		t.Fatal("closed pool: set password")
+	}
+}

@@ -13,6 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/telegram-notifications/internal/config"
+	"github.com/jooservices/telegram-notifications/internal/console"
+	consoledb "github.com/jooservices/telegram-notifications/internal/console/postgres"
 	"github.com/jooservices/telegram-notifications/internal/health"
 	"github.com/jooservices/telegram-notifications/internal/producer"
 	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
@@ -20,6 +22,8 @@ import (
 	"github.com/jooservices/telegram-notifications/internal/registry/httpapi"
 	registrydb "github.com/jooservices/telegram-notifications/internal/registry/postgres"
 	"github.com/jooservices/telegram-notifications/internal/registry/telegram"
+	"github.com/jooservices/telegram-notifications/internal/summary"
+	"github.com/jooservices/telegram-notifications/internal/webui"
 )
 
 func main() {
@@ -43,11 +47,24 @@ func run(ctx context.Context) error {
 	defer pool.Close()
 	box := registry.NewAESBox(settings.RegistryKey)
 	store := registrydb.New(pool)
-	service := registry.New(store, telegram.New("https://api.telegram.org"), box)
+	service := registry.New(store, telegram.New(settings.TelegramAPIURL), box)
+
+	accounts := console.New(consoledb.New(pool), console.DefaultIterations)
+	if settings.InitialAdminUsername != "" {
+		created, err := accounts.EnsureInitialUser(ctx, settings.InitialAdminUsername, settings.InitialAdminPassword)
+		if err != nil {
+			return err
+		}
+		if created {
+			log.Print("created the initial console account")
+		}
+	}
 
 	mux := http.NewServeMux()
 	health.Register(mux, store, settings.ReadyTimeout)
-	httpapi.Register(mux, service, producer.New(producerdb.New(pool), settings.OperatorAPIKey, settings.MaxPending), settings.OperatorAPIKey)
+	httpapi.Register(mux, service, producer.New(producerdb.New(pool), settings.OperatorAPIKey, settings.MaxPending), settings.OperatorAPIKey,
+		httpapi.WithConsole(accounts), httpapi.WithDashboard(summary.New(pool, settings.MaxPending)))
+	mux.Handle("/", webui.Handler())
 	server := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
