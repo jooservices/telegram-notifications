@@ -84,3 +84,13 @@ func TestServeTreatsServerCloseAsClean(t *testing.T) {
 		t.Fatalf("closed server: %v", err)
 	}
 }
+
+func TestRunReportsInitialAccountFailure(t *testing.T) {
+	setValidConfig(t)
+	t.Setenv("DATABASE_URL", "postgres://test:test@127.0.0.1:1/testdb?sslmode=disable&connect_timeout=1")
+	t.Setenv("INITIAL_ADMIN_USERNAME", "admin")
+	t.Setenv("INITIAL_ADMIN_PASSWORD", "a long enough password")
+	if err := run(context.Background()); err == nil {
+		t.Fatal("run ignored an unreachable database while seeding the first account")
+	}
+}

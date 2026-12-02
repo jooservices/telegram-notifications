@@ -136,3 +136,72 @@ CREATE INDEX IF NOT EXISTS notification_outbox_accepted_at_idx ON notification_o
 CREATE INDEX IF NOT EXISTS notification_outbox_completed_at_idx ON notification_outbox (completed_at) WHERE completed_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS notification_audit_target_idx ON notification_audit (target_type, target_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS notification_audit_occurred_at_idx ON notification_audit (occurred_at);
+
+-- Channel display name (optional, operator-facing only).
+ALTER TABLE telegram_destinations ADD COLUMN IF NOT EXISTS label text;
+ALTER TABLE telegram_destinations DROP CONSTRAINT IF EXISTS telegram_destinations_label_check;
+ALTER TABLE telegram_destinations ADD CONSTRAINT telegram_destinations_label_check
+    CHECK (label IS NULL OR length(label) BETWEEN 1 AND 64);
+
+-- Producer API keys: several active keys per producer allow rotation with overlap.
+CREATE TABLE IF NOT EXISTS producer_keys (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    producer_id uuid NOT NULL REFERENCES notification_producers(id),
+    key_hash bytea NOT NULL UNIQUE,
+    status text NOT NULL CHECK (status IN ('active', 'revoked')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    last_used_at timestamptz,
+    revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS producer_keys_producer_idx ON producer_keys (producer_id);
+ALTER TABLE notification_producers ALTER COLUMN key_hash DROP NOT NULL;
+INSERT INTO producer_keys (producer_id, key_hash, status)
+    SELECT id, key_hash, 'active' FROM notification_producers WHERE key_hash IS NOT NULL
+    ON CONFLICT (key_hash) DO NOTHING;
+
+-- Per-producer admission limits (token bucket plus optional daily quota). Rows are absent until an operator customises a producer.
+CREATE TABLE IF NOT EXISTS producer_limit_defaults (
+    id boolean PRIMARY KEY DEFAULT true CHECK (id),
+    rate_per_minute integer NOT NULL CHECK (rate_per_minute BETWEEN 0 AND 100000),
+    burst integer NOT NULL CHECK (burst BETWEEN 1 AND 100000),
+    daily_quota integer CHECK (daily_quota IS NULL OR daily_quota BETWEEN 1 AND 100000000),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO producer_limit_defaults (id, rate_per_minute, burst, daily_quota) VALUES (true, 60, 20, 10000)
+    ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS producer_limits (
+    producer_id uuid PRIMARY KEY REFERENCES notification_producers(id),
+    rate_per_minute integer NOT NULL CHECK (rate_per_minute BETWEEN 0 AND 100000),
+    burst integer NOT NULL CHECK (burst BETWEEN 1 AND 100000),
+    daily_quota integer CHECK (daily_quota IS NULL OR daily_quota BETWEEN 1 AND 100000000),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS producer_rate_state (
+    producer_id uuid PRIMARY KEY REFERENCES notification_producers(id),
+    tokens double precision NOT NULL,
+    refilled_at timestamptz NOT NULL,
+    usage_day date NOT NULL,
+    usage_count integer NOT NULL DEFAULT 0 CHECK (usage_count >= 0)
+);
+
+-- Operator console accounts and sessions.
+CREATE TABLE IF NOT EXISTS console_users (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    username text NOT NULL UNIQUE CHECK (username ~ '^[a-z][a-z0-9_.-]{2,63}$'),
+    password_hash text NOT NULL,
+    failed_attempts integer NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+    locked_until timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS console_sessions (
+    token_hash bytea PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES console_users(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS console_sessions_user_idx ON console_sessions (user_id);
+CREATE INDEX IF NOT EXISTS console_sessions_expires_idx ON console_sessions (expires_at);

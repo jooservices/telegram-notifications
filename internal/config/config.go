@@ -23,6 +23,11 @@ type Config struct {
 	BotMinInterval         time.Duration
 	DestinationMinInterval time.Duration
 	MaxSendAttempts        int
+	// InitialAdminUsername and InitialAdminPassword seed the first console account when none exists.
+	InitialAdminUsername string
+	InitialAdminPassword string
+	// TelegramAPIURL is the Bot API base, overridden only to point tests at a mock.
+	TelegramAPIURL string
 }
 
 // MTProtoWorkerConfig is separate from the API config. Only a sender needs
@@ -122,7 +127,18 @@ func Load() (Config, error) {
 			return Config{}, errors.New("MAX_SEND_ATTEMPTS must be between 1 and 20")
 		}
 	}
-	return Config{ListenAddress: address, DatabaseURL: dsn, ReadyTimeout: timeout,
+	telegramURL := os.Getenv("TELEGRAM_API_URL")
+	if telegramURL == "" {
+		telegramURL = "https://api.telegram.org"
+	}
+	if parsedTelegram, err := url.Parse(telegramURL); err != nil || parsedTelegram.Host == "" || (parsedTelegram.Scheme != "https" && parsedTelegram.Scheme != "http") {
+		return Config{}, errors.New("TELEGRAM_API_URL must be an http or https URL")
+	}
+	adminUser, adminPassword := os.Getenv("INITIAL_ADMIN_USERNAME"), os.Getenv("INITIAL_ADMIN_PASSWORD")
+	if (adminUser == "") != (adminPassword == "") {
+		return Config{}, errors.New("INITIAL_ADMIN_USERNAME and INITIAL_ADMIN_PASSWORD must be set together")
+	}
+	return Config{TelegramAPIURL: telegramURL, InitialAdminUsername: adminUser, InitialAdminPassword: adminPassword, ListenAddress: address, DatabaseURL: dsn, ReadyTimeout: timeout,
 		OperatorAPIKey: operatorKey, RegistryKey: key, MaxPending: maxPending,
 		BotMinInterval: botInterval, DestinationMinInterval: destinationInterval, MaxSendAttempts: maxAttempts}, nil
 }

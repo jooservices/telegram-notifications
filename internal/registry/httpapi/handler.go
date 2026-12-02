@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jooservices/telegram-notifications/internal/console"
 	"github.com/jooservices/telegram-notifications/internal/producer"
 	"github.com/jooservices/telegram-notifications/internal/registry"
 )
@@ -24,11 +25,18 @@ type handler struct {
 	service   *registry.Service
 	producers *producer.Service
 	keyHash   [32]byte
+	console   *console.Service
+	dashboard Dashboard
 }
 
+var errCSRF = errors.New("state-changing console requests need the X-Requested-With header")
+
 // Register protects all operator routes with a configured bearer credential.
-func Register(mux *http.ServeMux, service *registry.Service, producers *producer.Service, operatorKey string) {
+func Register(mux *http.ServeMux, service *registry.Service, producers *producer.Service, operatorKey string, options ...Option) {
 	h := &handler{service: service, producers: producers, keyHash: sha256.Sum256([]byte(operatorKey))}
+	for _, option := range options {
+		option(h)
+	}
 	routes := http.NewServeMux()
 	routes.HandleFunc("POST /v1/operator/bots", h.registerBot)
 	routes.HandleFunc("GET /v1/operator/bots/{id}", h.getBot)
@@ -45,9 +53,26 @@ func Register(mux *http.ServeMux, service *registry.Service, producers *producer
 	routes.HandleFunc("POST /v1/operator/grants", h.grant)
 	routes.HandleFunc("GET /v1/operator/grants/{id}", h.getGrant)
 	routes.HandleFunc("POST /v1/operator/grants/{id}/revoke", h.revokeGrant)
+	routes.HandleFunc("GET /v1/operator/producers", h.listProducers)
+	routes.HandleFunc("GET /v1/operator/bots", h.listBots)
+	routes.HandleFunc("GET /v1/operator/destinations", h.listDestinations)
+	routes.HandleFunc("GET /v1/operator/grants", h.listGrants)
+	routes.HandleFunc("POST /v1/operator/producers/{id}/keys", h.issueKey)
+	routes.HandleFunc("GET /v1/operator/producers/{id}/keys", h.listKeys)
+	routes.HandleFunc("POST /v1/operator/producers/{id}/keys/{keyId}/revoke", h.revokeKey)
+	routes.HandleFunc("GET /v1/operator/producers/{id}/limits", h.getLimits)
+	routes.HandleFunc("PUT /v1/operator/producers/{id}/limits", h.setLimits)
+	routes.HandleFunc("GET /v1/operator/limits", h.listLimits)
+	routes.HandleFunc("GET /v1/operator/limits/defaults", h.getLimitDefaults)
+	routes.HandleFunc("PUT /v1/operator/limits/defaults", h.setLimitDefaults)
+	routes.HandleFunc("GET /v1/operator/dashboard", h.dashboardView)
 	routes.HandleFunc("GET /v1/operator/audit", h.audit)
 	routes.HandleFunc("GET /v1/operator/notifications/{id}", h.traceNotification)
 	mux.Handle("/v1/operator/", h.authenticate(routes))
+	mux.HandleFunc("POST /v1/auth/login", h.login)
+	mux.HandleFunc("POST /v1/auth/logout", h.logout)
+	mux.HandleFunc("GET /v1/auth/me", h.me)
+	mux.HandleFunc("POST /v1/auth/password", h.changePassword)
 	mux.HandleFunc("POST /v1/producer/notifications", h.submitNotification)
 	mux.HandleFunc("GET /v1/producer/notifications/{id}", h.getNotificationReceipt)
 }
@@ -137,7 +162,7 @@ func (h *handler) audit(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = parsed
 	}
-	value, err := h.producers.Audit(r.Context(), limit)
+	value, err := h.producers.AuditFiltered(r.Context(), limit, r.URL.Query().Get("action"))
 	respond(w, http.StatusOK, value, err)
 }
 
@@ -182,15 +207,23 @@ func producerKey(r *http.Request) string {
 
 func (h *handler) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		value := r.Header.Get("Authorization")
-		if !strings.HasPrefix(value, "Bearer ") {
-			respondError(w, http.StatusUnauthorized, "operator authorization required")
-			return
-		}
-		presented := sha256.Sum256([]byte(strings.TrimPrefix(value, "Bearer ")))
-		if subtle.ConstantTimeCompare(presented[:], h.keyHash[:]) != 1 {
-			respondError(w, http.StatusUnauthorized, "operator authorization required")
-			return
+		if value := r.Header.Get("Authorization"); strings.HasPrefix(value, "Bearer ") {
+			presented := sha256.Sum256([]byte(strings.TrimPrefix(value, "Bearer ")))
+			if subtle.ConstantTimeCompare(presented[:], h.keyHash[:]) != 1 {
+				respondError(w, http.StatusUnauthorized, "operator authorization required")
+				return
+			}
+		} else {
+			user, err := h.sessionUser(r)
+			if errors.Is(err, errCSRF) {
+				respondError(w, http.StatusForbidden, err.Error())
+				return
+			}
+			if err != nil {
+				respondError(w, http.StatusUnauthorized, "operator authorization required")
+				return
+			}
+			r = withActor(r, user)
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
@@ -243,6 +276,7 @@ func (h *handler) registerDestination(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		BotID  string `json:"bot_id"`
 		ChatID string `json:"chat_id"`
+		Name   string `json:"name"`
 	}
 	if !decode(w, r, &input) {
 		return
@@ -250,7 +284,7 @@ func (h *handler) registerDestination(w http.ResponseWriter, r *http.Request) {
 	if !validID(w, input.BotID) {
 		return
 	}
-	destination, err := h.service.RegisterDestination(r.Context(), input.BotID, input.ChatID)
+	destination, err := h.service.RegisterDestination(r.Context(), input.BotID, input.ChatID, input.Name)
 	respond(w, http.StatusCreated, destination, err)
 }
 
@@ -330,6 +364,24 @@ func respondFailure(w http.ResponseWriter, err error) {
 		respondError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, producer.ErrIdempotency):
 		respondError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, producer.ErrRateLimited):
+		var limited *producer.RateLimited
+		errors.As(err, &limited)
+		w.Header().Set("Retry-After", retryAfter(limited.RetryAfterSeconds))
+		respondError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, producer.ErrInactive):
+		respondError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, console.ErrInvalidCredentials), errors.Is(err, console.ErrUnauthenticated):
+		respondError(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, console.ErrWeakPassword):
+		respondError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, errCSRF):
+		respondError(w, http.StatusForbidden, err.Error())
+	case errors.As(err, new(*console.LockedError)):
+		var locked *console.LockedError
+		errors.As(err, &locked)
+		w.Header().Set("Retry-After", retryAfter(locked.RetryAfterSeconds))
+		respondError(w, http.StatusTooManyRequests, err.Error())
 	case errors.Is(err, producer.ErrCapacity):
 		w.Header().Set("Retry-After", "5")
 		respondError(w, http.StatusServiceUnavailable, err.Error())

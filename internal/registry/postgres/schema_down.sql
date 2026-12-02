@@ -1,3 +1,9 @@
+DROP TABLE IF EXISTS console_sessions;
+DROP TABLE IF EXISTS console_users;
+DROP TABLE IF EXISTS producer_rate_state;
+DROP TABLE IF EXISTS producer_limits;
+DROP TABLE IF EXISTS producer_limit_defaults;
+DROP TABLE IF EXISTS producer_keys;
 DROP TABLE IF EXISTS notification_rate_limits;
 DROP TABLE IF EXISTS notification_outbox;
 DROP TABLE IF EXISTS notification_audit;

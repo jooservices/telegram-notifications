@@ -24,12 +24,15 @@ func (s *Store) CreateProducer(ctx context.Context, name string, hash [32]byte, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var record producer.Producer
-	err = tx.QueryRow(ctx, `INSERT INTO notification_producers(name,key_hash,status) VALUES($1,$2,'active')
-		RETURNING id::text,name,status`, name, hash[:]).Scan(&record.ID, &record.Name, &record.Status)
+	err = tx.QueryRow(ctx, `INSERT INTO notification_producers(name,status) VALUES($1,'active')
+		RETURNING id::text,name,status`, name).Scan(&record.ID, &record.Name, &record.Status)
 	if err != nil {
 		return producer.Producer{}, classify(err)
 	}
 	if err = audit(ctx, tx, actor, "producer", record.ID, "created"); err != nil {
+		return producer.Producer{}, err
+	}
+	if _, err = insertKey(ctx, tx, record.ID, hash, actor); err != nil {
 		return producer.Producer{}, err
 	}
 	return record, tx.Commit(ctx)
@@ -147,35 +150,16 @@ func (s *Store) Revoke(ctx context.Context, id, actor string) (producer.Grant, e
 	return record, tx.Commit(ctx)
 }
 
-func (s *Store) Audit(ctx context.Context, limit int) ([]producer.Audit, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id,actor,target_type,target_id::text,action,occurred_at
-		FROM notification_audit ORDER BY id DESC LIMIT $1`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	records := make([]producer.Audit, 0)
-	for rows.Next() {
-		var record producer.Audit
-		if err := rows.Scan(&record.ID, &record.Actor, &record.TargetType, &record.TargetID, &record.Action, &record.OccurredAt); err != nil {
-			return nil, err
-		}
-		records = append(records, record)
-	}
-	return records, rows.Err()
-}
-
 func (s *Store) Submit(ctx context.Context, request producer.Submission) (producer.Receipt, error) {
+	var keyID string
+	defer func() { s.touchKey(ctx, keyID) }() // registered first, so it runs after the transaction released its connection
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return producer.Receipt{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var producerID string
-	err = tx.QueryRow(ctx, `SELECT id::text FROM notification_producers WHERE key_hash=$1 AND status='active' FOR SHARE`, request.KeyHash[:]).Scan(&producerID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return producer.Receipt{}, producer.ErrUnauthenticated
-	}
+	producerID, resolvedKey, err := authenticate(ctx, tx, request.KeyHash)
+	keyID = resolvedKey
 	if err != nil {
 		return producer.Receipt{}, err
 	}
@@ -217,6 +201,9 @@ func (s *Store) Submit(ctx context.Context, request producer.Submission) (produc
 	if pending >= request.Capacity {
 		return producer.Receipt{}, producer.ErrCapacity
 	}
+	if err = consumeAllowance(ctx, tx, producerID); err != nil {
+		return producer.Receipt{}, err
+	}
 	var receipt producer.Receipt
 	err = tx.QueryRow(ctx, `INSERT INTO notification_outbox(producer_id,destination_id,text,idempotency_key,payload_hash)
 		VALUES($1,$2,$3,$4,$5) RETURNING id::text,status,accepted_at`, producerID, request.DestinationID, request.Text, request.IdempotencyKey, request.PayloadHash[:]).Scan(&receipt.ID, &receipt.Status, &receipt.AcceptedAt)
@@ -227,16 +214,15 @@ func (s *Store) Submit(ctx context.Context, request producer.Submission) (produc
 }
 
 func (s *Store) Receipt(ctx context.Context, hash [32]byte, id string) (producer.Receipt, error) {
+	var keyID string
+	defer func() { s.touchKey(ctx, keyID) }() // registered first, so it runs after the transaction released its connection
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return producer.Receipt{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	var producerID string
-	err = tx.QueryRow(ctx, `SELECT id::text FROM notification_producers WHERE key_hash=$1 AND status='active' FOR SHARE`, hash[:]).Scan(&producerID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return producer.Receipt{}, producer.ErrUnauthenticated
-	}
+	producerID, resolvedKey, err := authenticate(ctx, tx, hash)
+	keyID = resolvedKey
 	if err != nil {
 		return producer.Receipt{}, err
 	}
