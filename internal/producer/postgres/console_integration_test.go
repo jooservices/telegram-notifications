@@ -289,18 +289,9 @@ func TestListViewsAndAuditFilter(t *testing.T) {
 	}
 }
 
-func TestCounterLockFailureAndScanFailures(t *testing.T) {
+func TestCounterReadFailureAndScanFailures(t *testing.T) {
 	store, pool, identity, destination, _ := fixture(t)
 	ctx := context.Background()
-	if _, err := pool.Exec(ctx, `REVOKE UPDATE ON producer_rate_state FROM CURRENT_USER`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Submit(ctx, testSubmission(destination.ID)); err == nil {
-		t.Fatal("submit accepted although the counter row could not be locked")
-	}
-	if _, err := pool.Exec(ctx, `GRANT UPDATE ON producer_rate_state TO CURRENT_USER`); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := store.IssueKey(ctx, identity.ID, [32]byte{3}, "a"); err != nil {
 		t.Fatal(err)
 	}
@@ -330,6 +321,16 @@ func TestCounterLockFailureAndScanFailures(t *testing.T) {
 	}
 	if _, err := store.SetProducerLimits(ctx, identity.ID, producer.Limits{RatePerMinute: 1, Burst: 1}, "a"); err == nil {
 		t.Fatal("limits were returned from an unreadable row")
+	}
+	// The counter row can be inserted but not read back into the expected types.
+	if _, err := pool.Exec(ctx, `ALTER TABLE producer_rate_state DROP CONSTRAINT producer_rate_state_usage_count_check`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE producer_rate_state ALTER COLUMN usage_count DROP DEFAULT, ALTER COLUMN usage_count TYPE text USING usage_count::text`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Submit(ctx, testSubmission(destination.ID)); err == nil {
+		t.Fatal("submit accepted although the counter row could not be read")
 	}
 }
 
