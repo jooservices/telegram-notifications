@@ -381,3 +381,22 @@ func TestRevokingACarriedOverKeyClearsTheLegacyColumn(t *testing.T) {
 		t.Fatalf("revoked legacy key stays valid for the previous release: %v %v", column, err)
 	}
 }
+
+func TestRevokeIsAtomicWithClearingTheLegacyColumn(t *testing.T) {
+	store, pool, identity, _, _ := fixture(t)
+	ctx := context.Background()
+	key, err := store.IssueKey(ctx, identity.ID, [32]byte{9}, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE notification_producers DROP COLUMN key_hash`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RevokeKey(ctx, identity.ID, key.ID, "a"); err == nil {
+		t.Fatal("revoke succeeded although the legacy column could not be cleared")
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM producer_keys WHERE id=$1`, key.ID).Scan(&status); err != nil || status != "active" {
+		t.Fatalf("a failed revoke must leave the key active: %q %v", status, err)
+	}
+}
