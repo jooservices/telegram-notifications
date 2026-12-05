@@ -21,6 +21,7 @@ var (
 	ErrForbidden       = errors.New("producer is not granted this destination")
 	ErrIdempotency     = errors.New("idempotency key already used for another payload")
 	ErrCapacity        = errors.New("notification queue is at capacity")
+	ErrInactive        = errors.New("producer is not active")
 )
 
 var producerName = regexp.MustCompile(`^[a-z][a-z0-9_-]{2,63}$`)
@@ -97,13 +98,15 @@ type Submission struct {
 }
 
 type Store interface {
+	KeyStore
+	ViewStore
+	LimitStore
 	CreateProducer(context.Context, string, [32]byte, string) (Producer, error)
 	GetProducer(context.Context, string) (Producer, error)
 	DisableProducer(context.Context, string, string) (Producer, error)
 	Grant(context.Context, string, string, string) (Grant, error)
 	GetGrant(context.Context, string) (Grant, error)
 	Revoke(context.Context, string, string) (Grant, error)
-	Audit(context.Context, int) ([]Audit, error)
 	Submit(context.Context, Submission) (Receipt, error)
 	Receipt(context.Context, [32]byte, string) (Receipt, error)
 	Trace(context.Context, string) (NotificationTrace, error)
@@ -130,19 +133,18 @@ func (s *Service) SetRetention(ctx context.Context, id string, textDays, metadat
 	if textDays < 1 || textDays > 30 || metadataDays < textDays || metadataDays > 90 {
 		return RetentionPolicy{}, ErrInvalid
 	}
-	return s.store.SetRetention(ctx, id, textDays, metadataDays, s.actor)
+	return s.store.SetRetention(ctx, id, textDays, metadataDays, s.actorOf(ctx))
 }
 
 func (s *Service) Register(ctx context.Context, name string) (IssuedProducer, error) {
 	if !producerName.MatchString(name) {
 		return IssuedProducer{}, ErrInvalid
 	}
-	secret := make([]byte, 32)
-	if _, err := io.ReadFull(s.random, secret); err != nil {
+	key, hash, err := newSecret(s.random)
+	if err != nil {
 		return IssuedProducer{}, err
 	}
-	key := base64.RawURLEncoding.EncodeToString(secret)
-	producer, err := s.store.CreateProducer(ctx, name, sha256.Sum256([]byte(key)), s.actor)
+	producer, err := s.store.CreateProducer(ctx, name, hash, s.actorOf(ctx))
 	if err != nil {
 		return IssuedProducer{}, err
 	}
@@ -154,11 +156,11 @@ func (s *Service) Producer(ctx context.Context, id string) (Producer, error) {
 }
 
 func (s *Service) Disable(ctx context.Context, id string) (Producer, error) {
-	return s.store.DisableProducer(ctx, id, s.actor)
+	return s.store.DisableProducer(ctx, id, s.actorOf(ctx))
 }
 
 func (s *Service) Grant(ctx context.Context, producerID, destinationID string) (Grant, error) {
-	return s.store.Grant(ctx, producerID, destinationID, s.actor)
+	return s.store.Grant(ctx, producerID, destinationID, s.actorOf(ctx))
 }
 
 func (s *Service) GrantRecord(ctx context.Context, id string) (Grant, error) {
@@ -166,14 +168,7 @@ func (s *Service) GrantRecord(ctx context.Context, id string) (Grant, error) {
 }
 
 func (s *Service) Revoke(ctx context.Context, id string) (Grant, error) {
-	return s.store.Revoke(ctx, id, s.actor)
-}
-
-func (s *Service) Audit(ctx context.Context, limit int) ([]Audit, error) {
-	if limit < 1 || limit > 100 {
-		return nil, ErrInvalid
-	}
-	return s.store.Audit(ctx, limit)
+	return s.store.Revoke(ctx, id, s.actorOf(ctx))
 }
 
 func (s *Service) Submit(ctx context.Context, key, destinationID, message, idempotencyKey string) (Receipt, error) {

@@ -138,3 +138,34 @@ func TestLoadMTProtoWorker(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConsoleAndTelegramSettings(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://test:test@localhost:5432/testdb")
+	t.Setenv("OPERATOR_API_KEY", "test-only-operator-key-with-32-characters")
+	t.Setenv("REGISTRY_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
+	t.Setenv("INITIAL_ADMIN_USERNAME", "")
+	t.Setenv("INITIAL_ADMIN_PASSWORD", "")
+	t.Setenv("TELEGRAM_API_URL", "")
+	settings, err := Load()
+	if err != nil || settings.TelegramAPIURL != "https://api.telegram.org" || settings.InitialAdminUsername != "" {
+		t.Fatalf("defaults: %+v %v", settings, err)
+	}
+	t.Setenv("INITIAL_ADMIN_USERNAME", "admin")
+	t.Setenv("INITIAL_ADMIN_PASSWORD", "a long enough password")
+	t.Setenv("TELEGRAM_API_URL", "http://127.0.0.1:9999")
+	settings, err = Load()
+	if err != nil || settings.TelegramAPIURL != "http://127.0.0.1:9999" || settings.InitialAdminUsername != "admin" || settings.InitialAdminPassword != "a long enough password" {
+		t.Fatalf("overrides: %+v %v", settings, err)
+	}
+	for _, bad := range []string{"ftp://example.com", "not a url", "https://"} {
+		t.Setenv("TELEGRAM_API_URL", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TELEGRAM_API_URL") {
+			t.Fatalf("telegram url %q accepted: %v", bad, err)
+		}
+	}
+	t.Setenv("TELEGRAM_API_URL", "")
+	t.Setenv("INITIAL_ADMIN_PASSWORD", "")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "INITIAL_ADMIN") {
+		t.Fatalf("half-set initial account accepted: %v", err)
+	}
+}

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -34,6 +37,9 @@ type Destination struct {
 	Type    string `json:"type"`
 	Status  string `json:"status"`
 	Version int64  `json:"version"`
+	Name    string `json:"name,omitempty"`
+	// BotUsername is filled by list reads only.
+	BotUsername string `json:"bot_username,omitempty"`
 }
 
 type BotIdentity struct {
@@ -44,6 +50,8 @@ type BotIdentity struct {
 type ChatIdentity struct {
 	ChatID string
 	Type   string
+	// Name is the optional operator-facing label stored when the destination is created.
+	Name string
 }
 
 type BotSecret struct {
@@ -75,6 +83,8 @@ type Store interface {
 	ActivateDestination(context.Context, string, int64, int64, ChatIdentity) (Destination, error)
 	GetDestination(context.Context, string) (Destination, error)
 	DisableDestination(context.Context, string) (Destination, error)
+	ListBots(context.Context) ([]Bot, error)
+	ListDestinations(context.Context) ([]Destination, error)
 }
 
 type Service struct {
@@ -135,8 +145,9 @@ func (s *Service) RotateBot(ctx context.Context, id, token string) (Bot, error) 
 	return s.store.ActivateRotation(ctx, id, version, identity, sealed)
 }
 
-func (s *Service) RegisterDestination(ctx context.Context, botID, chatID string) (Destination, error) {
-	if !chatIDPattern.MatchString(chatID) {
+func (s *Service) RegisterDestination(ctx context.Context, botID, chatID, name string) (Destination, error) {
+	name = strings.TrimSpace(name)
+	if !chatIDPattern.MatchString(chatID) || !validName(name) {
 		return Destination{}, ErrInvalidDestination
 	}
 	bot, err := s.store.ActiveBot(ctx, botID)
@@ -154,7 +165,27 @@ func (s *Service) RegisterDestination(ctx context.Context, botID, chatID string)
 		}
 		return Destination{}, ErrInvalidDestination
 	}
+	chat.Name = name
 	return s.store.CreateDestination(ctx, botID, bot.Version, chat)
+}
+
+// validName accepts an empty name or 1-64 printable characters.
+func validName(name string) bool {
+	if utf8.RuneCountInString(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) Bots(ctx context.Context) ([]Bot, error) { return s.store.ListBots(ctx) }
+
+func (s *Service) Destinations(ctx context.Context) ([]Destination, error) {
+	return s.store.ListDestinations(ctx)
 }
 
 func (s *Service) Destination(ctx context.Context, id string) (Destination, error) {

@@ -68,7 +68,7 @@ func TestProducerGrantIsolationRevocationAndAudit_AC1_AC2_AC3(t *testing.T) {
 		t.Fatalf("producer read leaked key: %d %s", status, body)
 	}
 	var stored []byte
-	if err := fixture.pool.QueryRow(context.Background(), `SELECT key_hash FROM notification_producers WHERE id=$1`, first.ID).Scan(&stored); err != nil {
+	if err := fixture.pool.QueryRow(context.Background(), `SELECT key_hash FROM producer_keys WHERE producer_id=$1`, first.ID).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(stored), first.APIKey) {
