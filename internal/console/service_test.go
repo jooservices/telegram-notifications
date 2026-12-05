@@ -14,7 +14,9 @@ type fakeStore struct {
 	accounts   map[string]Account
 	users      int
 	sessions   map[[32]byte]User
-	failures   int
+	failures   []string
+	wait       int
+	waitErr    error
 	cleared    bool
 	passwords  map[string]string
 	keptHash   [32]byte
@@ -50,11 +52,18 @@ func (f *fakeStore) CreateUser(_ context.Context, username, hash string) (User, 
 	f.accounts[username] = Account{User: User{ID: "id-" + username, Username: username}, PasswordHash: hash}
 	return User{ID: "id-" + username, Username: username}, nil
 }
-func (f *fakeStore) RecordFailure(context.Context, string) error { f.failures++; return f.failureErr }
+func (f *fakeStore) Throttle(context.Context, string) (int, error) { return f.wait, f.waitErr }
+func (f *fakeStore) RecordFailure(_ context.Context, username string) error {
+	f.failures = append(f.failures, username)
+	return f.failureErr
+}
 func (f *fakeStore) ClearFailures(context.Context, string) error { f.cleared = true; return f.clearErr }
-func (f *fakeStore) CreateSession(_ context.Context, userID string, hash [32]byte, _ time.Duration) error {
+func (f *fakeStore) CreateSession(_ context.Context, userID, _ string, hash [32]byte, _ time.Duration) error {
+	if f.sessionErr != nil {
+		return f.sessionErr
+	}
 	f.sessions[hash] = User{ID: userID, Username: strings.TrimPrefix(userID, "id-")}
-	return f.sessionErr
+	return nil
 }
 func (f *fakeStore) SessionUser(_ context.Context, hash [32]byte, _ time.Duration) (User, error) {
 	user, ok := f.sessions[hash]
@@ -126,11 +135,11 @@ func TestPasswordHashesAreSaltedAndVerify(t *testing.T) {
 func TestLoginOutcomes(t *testing.T) {
 	service, store := seeded(t)
 	ctx := context.Background()
-	if _, _, err := service.Login(ctx, "nobody", "x"); !errors.Is(err, ErrInvalidCredentials) {
-		t.Fatalf("unknown user: %v", err)
+	if _, _, err := service.Login(ctx, "nobody", "x"); !errors.Is(err, ErrInvalidCredentials) || len(store.failures) != 1 || store.failures[0] != "nobody" {
+		t.Fatalf("unknown user must count as a failure too: %v %v", err, store.failures)
 	}
-	if _, _, err := service.Login(ctx, "admin", "wrong"); !errors.Is(err, ErrInvalidCredentials) || store.failures != 1 {
-		t.Fatalf("wrong password: %v failures=%d", err, store.failures)
+	if _, _, err := service.Login(ctx, "admin", "wrong"); !errors.Is(err, ErrInvalidCredentials) || len(store.failures) != 2 {
+		t.Fatalf("wrong password: %v failures=%v", err, store.failures)
 	}
 	token, user, err := service.Login(ctx, " ADMIN ", "a long enough password")
 	if err != nil || user.Username != "admin" || len(token) < 40 || !store.cleared {
@@ -139,18 +148,40 @@ func TestLoginOutcomes(t *testing.T) {
 	if got, err := service.Authenticate(ctx, token); err != nil || got.Username != "admin" {
 		t.Fatalf("authenticate: %v %+v", err, got)
 	}
-	account := store.accounts["admin"]
-	account.LockedFor = 42
-	store.accounts["admin"] = account
+	store.wait = 42
 	var locked *LockedError
 	if _, _, err := service.Login(ctx, "admin", "a long enough password"); !errors.As(err, &locked) || locked.RetryAfterSeconds != 42 || locked.Error() == "" {
 		t.Fatalf("lock not enforced: %v", err)
+	}
+	if _, _, err := service.Login(ctx, "nobody", "x"); !errors.As(err, &locked) {
+		t.Fatalf("an unknown username is throttled as well: %v", err)
+	}
+}
+
+func TestLongUsernamesAreCutBeforeTheyAreCounted(t *testing.T) {
+	service, store := seeded(t)
+	_, _, _ = service.Login(context.Background(), strings.Repeat("A", 500), "x")
+	if len(store.failures) != 1 || len(store.failures[0]) != 64 {
+		t.Fatalf("failure keyed by %d characters", len(store.failures[0]))
+	}
+}
+
+func TestSignInThatRacesAPasswordChangeIsRefused(t *testing.T) {
+	service, store := seeded(t)
+	store.sessionErr = ErrNotFound
+	if _, _, err := service.Login(context.Background(), "admin", "a long enough password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("session created for a password that was just replaced: %v", err)
 	}
 }
 
 func TestLoginStoreAndEntropyFailures(t *testing.T) {
 	service, store := seeded(t)
 	ctx := context.Background()
+	store.waitErr = errors.New("db down")
+	if _, _, err := service.Login(ctx, "admin", "x"); err == nil || errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("throttle failure: %v", err)
+	}
+	store.waitErr = nil
 	store.lookupErr = errors.New("db down")
 	if _, _, err := service.Login(ctx, "admin", "x"); err == nil || errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("lookup failure: %v", err)

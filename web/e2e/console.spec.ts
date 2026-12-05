@@ -24,9 +24,9 @@ test.describe.serial("operator console", () => {
   let page: Page;
   let firstKey = "";
   let destinationId = "";
-  let password = state().adminPassword;
+  let password = "";
 
-  test.beforeAll(async ({ browser }) => { page = await browser.newPage(); });
+  test.beforeAll(async ({ browser }) => { password = state().adminPassword; page = await browser.newPage(); });
   test.afterAll(async () => { await page.close(); });
 
   test("protects pages and signs in", async () => {

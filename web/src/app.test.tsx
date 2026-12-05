@@ -67,6 +67,14 @@ describe("authentication", () => {
     expect(calls.some((c) => c.path === "/v1/auth/logout")).toBe(true);
   });
 
+  it("leaves the console even when the sign-out call fails because the session already ended", async () => {
+    desktop();
+    mockApi({ ...admin, ...home, "POST /v1/auth/logout": { status: 401, body: { error: "sign-in required" } } });
+    renderRoute("/");
+    await userEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+  });
+
   it("returns to the login page when the session expires while working", async () => {
     mockApi({ ...admin, ...home });
     renderRoute("/");

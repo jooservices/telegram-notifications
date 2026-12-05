@@ -1,4 +1,5 @@
 import { useState } from "react";
+import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import MenuItem from "@mui/material/MenuItem";
 import TextField from "@mui/material/TextField";
@@ -8,6 +9,7 @@ import { useResource } from "../api/useResource";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import type { Column } from "../components/DataTable";
 import { FormDrawer } from "../components/FormDrawer";
+import { ErrorState } from "../components/States";
 import { useNotify } from "../components/Notify";
 import { ResourcePage } from "../components/ResourcePage";
 import { StatusBadge } from "../components/StatusBadge";
@@ -47,6 +49,12 @@ export function GrantsPage() {
       columns={columns}
       rowKey={(g) => g.id}
       empty={{ title: "No grants yet", hint: "A producer cannot send anything until it is granted a channel." }}
+      above={
+        <>
+          {producers.error && <Box sx={{ mb: 2 }}><ErrorState message={`Producers could not be loaded: ${producers.error}`} onRetry={producers.reload} /></Box>}
+          {channels.error && <Box sx={{ mb: 2 }}><ErrorState message={`Channels could not be loaded: ${channels.error}`} onRetry={channels.reload} /></Box>}
+        </>
+      }
       below={
         <>
           <FormDrawer open={adding} title="New grant" submitLabel="Grant access"

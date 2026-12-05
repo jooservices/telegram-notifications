@@ -34,7 +34,7 @@ func (s *Store) ProducerLimits(ctx context.Context, producerID string) (producer
 }
 
 func (s *Store) ListProducerLimits(ctx context.Context) ([]producer.ProducerLimits, error) {
-	rows, err := s.pool.Query(ctx, limitSelect+` ORDER BY p.name LIMIT $1`, listLimit)
+	rows, err := s.pool.Query(ctx, limitSelect+` ORDER BY p.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -106,13 +106,13 @@ func consumeAllowance(ctx context.Context, tx pgx.Tx, producerID string) error {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO producer_rate_state(producer_id,tokens,refilled_at,usage_day,usage_count)
-		VALUES($1,$2,now(),(now() AT TIME ZONE 'utc')::date,0) ON CONFLICT DO NOTHING`, producerID, float64(limits.Burst)); err != nil {
+		VALUES($1,$2,clock_timestamp(),(clock_timestamp() AT TIME ZONE 'utc')::date,0) ON CONFLICT DO NOTHING`, producerID, float64(limits.Burst)); err != nil {
 		return err
 	}
 	var state producer.BucketState
-	if err = tx.QueryRow(ctx, `SELECT tokens,extract(epoch FROM now()-refilled_at)::float8,
-		CASE WHEN usage_day=(now() AT TIME ZONE 'utc')::date THEN usage_count ELSE 0 END,
-		extract(epoch FROM date_trunc('day',now() AT TIME ZONE 'utc')+interval '1 day'-(now() AT TIME ZONE 'utc'))::float8
+	if err = tx.QueryRow(ctx, `SELECT tokens,extract(epoch FROM clock_timestamp()-refilled_at)::float8,
+		CASE WHEN usage_day=(clock_timestamp() AT TIME ZONE 'utc')::date THEN usage_count ELSE 0 END,
+		extract(epoch FROM date_trunc('day',clock_timestamp() AT TIME ZONE 'utc')+interval '1 day'-(clock_timestamp() AT TIME ZONE 'utc'))::float8
 		FROM producer_rate_state WHERE producer_id=$1 FOR UPDATE`, producerID).
 		Scan(&state.Tokens, &state.ElapsedSeconds, &state.UsedToday, &state.SecondsToMidnight); err != nil {
 		return err
@@ -121,7 +121,7 @@ func consumeAllowance(ctx context.Context, tx pgx.Tx, producerID string) error {
 	if retry > 0 {
 		return &producer.RateLimited{RetryAfterSeconds: retry}
 	}
-	_, err = tx.Exec(ctx, `UPDATE producer_rate_state SET tokens=$2,refilled_at=now(),usage_day=(now() AT TIME ZONE 'utc')::date,usage_count=$3
+	_, err = tx.Exec(ctx, `UPDATE producer_rate_state SET tokens=$2,refilled_at=clock_timestamp(),usage_day=(clock_timestamp() AT TIME ZONE 'utc')::date,usage_count=$3
 		WHERE producer_id=$1`, producerID, next.Tokens, next.UsedToday)
 	return err
 }

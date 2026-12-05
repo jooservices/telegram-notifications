@@ -1,4 +1,5 @@
 DROP TABLE IF EXISTS console_sessions;
+DROP TABLE IF EXISTS console_login_failures;
 DROP TABLE IF EXISTS console_users;
 DROP TABLE IF EXISTS producer_rate_state;
 DROP TABLE IF EXISTS producer_limits;

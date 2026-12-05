@@ -76,6 +76,7 @@ export function DashboardPage() {
               <Typography variant="h6">Recent audit</Typography>
               <Link component={RouterLink} to="/audit">View all</Link>
             </Stack>
+            {recent.error && <ErrorState message={recent.error} onRetry={recent.reload} />}
             {recent.data?.slice(0, 5).map((e) => (
               <Stack key={e.id} direction="row" gap={2} sx={{ py: 0.5 }}>
                 <Typography color="text.secondary" sx={{ minWidth: 130 }}>{formatTime(e.occurred_at)}</Typography>

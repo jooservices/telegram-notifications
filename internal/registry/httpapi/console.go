@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jooservices/telegram-notifications/internal/console"
 	"github.com/jooservices/telegram-notifications/internal/producer"
@@ -60,10 +59,12 @@ func (h *handler) sessionUser(r *http.Request) (console.User, error) {
 	return user, nil
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, maxAge time.Duration) {
+// setSessionCookie sends a browser-session cookie: the server alone decides when a session ends, because it slides
+// the expiry on every use, which a fixed cookie lifetime would contradict. A negative maxAge deletes the cookie.
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string, maxAge int) {
 	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", HttpOnly: true, Secure: secure,
-		SameSite: http.SameSiteStrictMode, MaxAge: int(maxAge.Seconds())})
+		SameSite: http.SameSiteStrictMode, MaxAge: maxAge})
 }
 
 func (h *handler) login(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +84,7 @@ func (h *handler) login(w http.ResponseWriter, r *http.Request) {
 		respondFailure(w, err)
 		return
 	}
-	setSessionCookie(w, r, token, console.SessionTTL)
+	setSessionCookie(w, r, token, 0)
 	respond(w, http.StatusOK, user, nil)
 }
 
@@ -96,7 +97,7 @@ func (h *handler) logout(w http.ResponseWriter, r *http.Request) {
 		respondFailure(w, err)
 		return
 	}
-	setSessionCookie(w, r, "", -time.Second)
+	setSessionCookie(w, r, "", -1)
 	respond(w, http.StatusOK, map[string]string{"status": "signed_out"}, nil)
 }
 

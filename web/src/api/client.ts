@@ -18,7 +18,12 @@ export async function request<T>(method: string, path: string, body?: unknown, s
     signal,
   });
   const text = await response.text();
-  const data: unknown = text ? JSON.parse(text) : undefined;
+  let data: unknown;
+  try {
+    data = text ? JSON.parse(text) : undefined;
+  } catch {
+    data = undefined; // a gateway page is not JSON; the status code still tells the story
+  }
   if (!response.ok) {
     const message = typeof data === "object" && data !== null && "error" in data ? String((data as { error: unknown }).error) : `Request failed (${response.status})`;
     if (response.status === 401 && !path.startsWith("/v1/auth/")) window.dispatchEvent(new Event(sessionExpired));

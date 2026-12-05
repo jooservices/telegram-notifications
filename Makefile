@@ -1,12 +1,18 @@
+.DEFAULT_GOAL := build
 .PHONY: web web-test e2e build migrate fmtcheck vet test test-integration smoke coverage precheck verify
 
-# The console is built first because it is embedded into the API binary.
-web:
-	rm -rf internal/webui/dist/assets internal/webui/dist/index.html
-	cd web && npm ci && npm run build
+# One install, whatever the number of parallel targets that need the dependencies.
+web/node_modules: web/package-lock.json
+	cd web && npm ci
+	touch web/node_modules
 
-web-test:
-	cd web && npm ci && npm run typecheck && npm run coverage
+# The console is built first because it is embedded into the API binary.
+web: web/node_modules
+	rm -rf internal/webui/dist/assets internal/webui/dist/index.html
+	cd web && npm run build
+
+web-test: web/node_modules
+	cd web && npm run typecheck && npm run coverage
 
 e2e: build
 	@test -n "$$JOOTN_TEST_DATABASE_URL" || (echo 'JOOTN_TEST_DATABASE_URL is required' >&2; exit 1)

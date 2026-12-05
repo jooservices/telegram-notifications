@@ -33,6 +33,11 @@ describe("request", () => {
     await expect(get("/v1/z")).rejects.toMatchObject({ status: 500, message: "Request failed (500)", retryAfter: undefined });
   });
 
+  it("keeps the status when a gateway answers with a page instead of JSON", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>bad gateway</html>", { status: 502 })));
+    await expect(get("/v1/operator/x")).rejects.toMatchObject({ status: 502, message: "Request failed (502)" });
+  });
+
   it("announces an expired session for operator calls but not for sign-in calls", async () => {
     mockApi({ "GET /v1/operator/a": { status: 401, body: { error: "no" } }, "GET /v1/auth/me": { status: 401, body: { error: "no" } } });
     const listener = vi.fn();
@@ -91,6 +96,15 @@ describe("useResource", () => {
     act(() => release("late"));
     expect(result.current.data).toBeUndefined();
     expect(result.current.error).toBeNull();
+  });
+
+  it("drops an answer that resolves after the request was cancelled", async () => {
+    let release: (v: string) => void = () => undefined;
+    const stubborn = vi.fn(() => new Promise<string>((resolve) => { release = resolve; }));
+    const { result, unmount } = renderHook(() => useResource(stubborn, []));
+    unmount();
+    await act(async () => { release("late"); });
+    expect(result.current.data).toBeUndefined();
   });
 });
 

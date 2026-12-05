@@ -165,9 +165,11 @@ func TestAdmitTokenBucketAndQuota(t *testing.T) {
 		{"empty bucket waits for one token", Limits{RatePerMinute: 60, Burst: 5}, BucketState{Tokens: 0.5}, 1, 0.5, 0},
 		{"slow rate rounds the wait up", Limits{RatePerMinute: 6, Burst: 1}, BucketState{Tokens: 0}, 10, 0, 0},
 		{"paused producer waits a minute", Limits{RatePerMinute: 0, Burst: 1}, BucketState{Tokens: 0}, 60, 0, 0},
-		{"paused producer still spends stored tokens", Limits{RatePerMinute: 0, Burst: 3}, BucketState{Tokens: 3}, 0, 2, 1},
+		{"paused producer is refused even with stored tokens", Limits{RatePerMinute: 0, Burst: 3}, BucketState{Tokens: 3}, 60, 3, 0},
+		{"paused producer is refused before the daily quota is read", Limits{RatePerMinute: 0, Burst: 3, DailyQuota: &quota}, BucketState{Tokens: 3, UsedToday: 9, SecondsToMidnight: 5}, 60, 3, 9},
 		{"quota exhausted waits until midnight", Limits{RatePerMinute: 6000, Burst: 100, DailyQuota: &quota}, BucketState{Tokens: 50, UsedToday: 2, SecondsToMidnight: 90.2}, 91, 50, 2},
 		{"quota wait is at least a second", Limits{RatePerMinute: 6000, Burst: 100, DailyQuota: &quota}, BucketState{Tokens: 50, UsedToday: 2, SecondsToMidnight: 0}, 1, 50, 2},
+		{"a clock that went backwards refills nothing", Limits{RatePerMinute: 60, Burst: 5}, BucketState{Tokens: 2, ElapsedSeconds: -30}, 0, 1, 1},
 		{"under quota is admitted", Limits{RatePerMinute: 6000, Burst: 100, DailyQuota: &quota}, BucketState{Tokens: 50, UsedToday: 1}, 0, 49, 2},
 	}
 	for _, c := range cases {

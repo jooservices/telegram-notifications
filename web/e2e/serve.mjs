@@ -12,7 +12,12 @@ if (!base) throw new Error("JOOTN_TEST_DATABASE_URL is required");
 const schema = `jootn_e2e_${Date.now()}`;
 const separator = base.includes("?") ? "&" : "?";
 const databaseUrl = `${base}${separator}search_path=${schema}`;
-execFileSync("psql", [base, "-v", "ON_ERROR_STOP=1", "-c", `CREATE SCHEMA ${schema}`], { stdio: "ignore" });
+try {
+  execFileSync("psql", [base, "-v", "ON_ERROR_STOP=1", "-c", `CREATE SCHEMA ${schema}`], { stdio: "ignore" });
+} catch {
+  // The error of execFileSync would repeat the database URL, which carries a password.
+  throw new Error("psql could not create the e2e schema in JOOTN_TEST_DATABASE_URL");
+}
 
 // Numeric chat IDs are echoed; a @name gets a stable fake number.
 const chatNumber = (raw) => (/^-?\d+$/.test(raw) ? Number(raw) : -(1_000_000_000 + [...raw].reduce((sum, ch) => (sum * 31 + ch.charCodeAt(0)) % 1_000_000, 7)));

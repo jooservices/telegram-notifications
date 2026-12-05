@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import Paper from "@mui/material/Paper";
 import Table from "@mui/material/Table";
 import TableBody from "@mui/material/TableBody";
@@ -88,6 +88,13 @@ export function DataTable<T>({ columns, rows, rowKey, empty, selectedKey, onSele
                 hover
                 selected={selectedKey === rowKey(row)}
                 onClick={onSelect && (() => onSelect(row))}
+                tabIndex={onSelect ? 0 : undefined}
+                onKeyDown={onSelect ? (event: KeyboardEvent<HTMLTableRowElement>) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onSelect(row);
+                  }
+                } : undefined}
                 sx={onSelect ? { cursor: "pointer" } : undefined}
               >
                 {columns.map((c) => (

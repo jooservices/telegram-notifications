@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import MenuItem from "@mui/material/MenuItem";
 import { Stack } from "../components/Stack";
@@ -9,6 +10,7 @@ import { useResource } from "../api/useResource";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import type { Column } from "../components/DataTable";
 import { FormDrawer } from "../components/FormDrawer";
+import { ErrorState } from "../components/States";
 import { useNotify } from "../components/Notify";
 import { ResourcePage } from "../components/ResourcePage";
 import { StatusBadge } from "../components/StatusBadge";
@@ -54,12 +56,15 @@ export function ChannelsPage() {
       resource={{ ...resource, data: resource.data && rows }}
       columns={columns}
       rowKey={(d) => d.id}
-      empty={{ title: "No channels yet", hint: "Add a bot first, then link a chat to it." }}
+      empty={filter ? { title: "No channels for this bot", hint: "Choose another bot or add a channel to this one." } : { title: "No channels yet", hint: "Add a bot first, then link a chat to it." }}
       above={
+        <>
+        {bots.error && <Box sx={{ mb: 2 }}><ErrorState message={`Bots could not be loaded: ${bots.error}`} onRetry={bots.reload} /></Box>}
         <TextField select size="small" label="Bot" value={filter} onChange={(e) => setFilter(e.target.value)} sx={{ minWidth: 220, mb: 2 }}>
           <MenuItem value="">All bots</MenuItem>
           {(bots.data ?? []).map((b) => <MenuItem key={b.id} value={b.id}>@{b.username}</MenuItem>)}
         </TextField>
+        </>
       }
       below={
         <>

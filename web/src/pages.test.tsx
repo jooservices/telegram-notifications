@@ -44,6 +44,53 @@ describe("dashboard", () => {
   });
 });
 
+describe("failures of secondary requests are shown", () => {
+  it("dashboard: the recent audit", async () => {
+    mockApi({ ...admin, "GET /v1/operator/dashboard": dashboard, "GET /v1/operator/audit?limit=100": { status: 500, body: { error: "audit down" } } });
+    renderRoute("/");
+    expect(await screen.findByText("audit down")).toBeInTheDocument();
+  });
+
+  it("channels: the bot list", async () => {
+    desktop();
+    mockApi({ ...admin, "GET /v1/operator/destinations": [destinations[0]], "GET /v1/operator/bots": { status: 500, body: { error: "bots down" } } });
+    renderRoute("/channels");
+    expect(await screen.findByText("Bots could not be loaded: bots down")).toBeInTheDocument();
+  });
+
+  it("channels: a filter that matches nothing has its own message", async () => {
+    desktop();
+    mockApi({ ...admin, "GET /v1/operator/destinations": [destinations[0]], "GET /v1/operator/bots": bots });
+    renderRoute("/channels");
+    await userEvent.click(await screen.findByRole("combobox", { name: "Bot" }));
+    await userEvent.click(await screen.findByRole("option", { name: "@beta" }));
+    expect(await screen.findByText("No channels for this bot")).toBeInTheDocument();
+  });
+
+  it("grants: producers and channels", async () => {
+    mockApi({ ...admin, "GET /v1/operator/grants": grants, "GET /v1/operator/producers": { status: 500, body: { error: "producers down" } }, "GET /v1/operator/destinations": { status: 500, body: { error: "channels down" } } });
+    renderRoute("/grants");
+    expect(await screen.findByText("Producers could not be loaded: producers down")).toBeInTheDocument();
+    expect(screen.getByText("Channels could not be loaded: channels down")).toBeInTheDocument();
+  });
+
+  it("limits: the defaults", async () => {
+    mockApi({ ...admin, "GET /v1/operator/limits": limits, "GET /v1/operator/limits/defaults": { status: 500, body: { error: "defaults down" } } });
+    renderRoute("/limits");
+    expect(await screen.findByText("defaults down")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit defaults" })).toBeDisabled();
+  });
+
+  it("producers: a grant that cannot be revoked", async () => {
+    mockApi({ ...admin, "GET /v1/operator/producers": producers, "GET /v1/operator/producers/p1/keys": keys, "GET /v1/operator/grants": grants, "POST /v1/operator/grants/g1/revoke": { status: 409, body: { error: "grant changed" } } });
+    renderRoute("/producers");
+    await userEvent.click(await screen.findByText("speedtest"));
+    await userEvent.click(screen.getByRole("tab", { name: "Grants" }));
+    await userEvent.click((await screen.findAllByRole("button", { name: "Revoke" }))[0]);
+    expect(await screen.findByText("grant changed")).toBeInTheDocument();
+  });
+});
+
 describe("profile", () => {
   async function open(extra = {}) {
     desktop();
@@ -288,6 +335,33 @@ describe("rate limits", () => {
     await userEvent.clear(within(drawer).getByLabelText(/Daily quota/));
     await userEvent.click(within(drawer).getByRole("button", { name: "Save limits" }));
     await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ rate_per_minute: 6, burst: 20, daily_quota: null }));
+  });
+
+  it("refuses a blank or malformed field instead of pausing the producer", async () => {
+    const { calls } = mockApi({ ...routes(), "PUT /v1/operator/producers/p1/limits": (b) => b });
+    renderRoute("/limits");
+    await userEvent.click(within(await screen.findByText("speedtest").then((e) => e.closest("tr") as HTMLElement)).getByRole("button", { name: "Edit" }));
+    const drawer = screen.getByRole("dialog", { name: /Edit limits for speedtest/ });
+    const save = () => userEvent.click(within(drawer).getByRole("button", { name: "Save limits" }));
+    const set = async (label: RegExp, value: string) => { await userEvent.clear(within(drawer).getByLabelText(label)); if (value) await userEvent.type(within(drawer).getByLabelText(label), value); };
+    await set(/Sustained rate/, "");
+    await save();
+    expect(await within(drawer).findByText("The rate must be a whole number.")).toBeInTheDocument();
+    await set(/Sustained rate/, "1.5");
+    await save();
+    expect(await within(drawer).findByText("The rate must be a whole number.")).toBeInTheDocument();
+    await set(/Sustained rate/, "100001");
+    await save();
+    expect(await within(drawer).findByText("The rate must be between 0 and 100,000.")).toBeInTheDocument();
+    await set(/Sustained rate/, "6");
+    await set(/Burst/, "0");
+    await save();
+    expect(await within(drawer).findByText("The burst must be between 1 and 100,000.")).toBeInTheDocument();
+    await set(/Burst/, "2");
+    await set(/Daily quota/, "1.5");
+    await save();
+    expect(await within(drawer).findByText("The daily quota must be a whole number.")).toBeInTheDocument();
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
   });
 
   it("edits the defaults", async () => {

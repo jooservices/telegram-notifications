@@ -122,7 +122,7 @@ func TestLoginSessionLockAndCookieFlags_AC1_AC2_AC3(t *testing.T) {
 	if status != http.StatusTooManyRequests || header.Get("Retry-After") == "" {
 		t.Fatalf("locked account login = %d retry-after=%q", status, header.Get("Retry-After"))
 	}
-	if _, err := f.pool.Exec(context.Background(), `UPDATE console_users SET locked_until=now()-interval '1 second'`); err != nil {
+	if _, err := f.pool.Exec(context.Background(), `UPDATE console_login_failures SET at = at - interval '2 minutes'`); err != nil {
 		t.Fatal(err)
 	}
 	if status, _, _ = f.raw(t, http.MethodPost, "/v1/auth/login", fmt.Sprintf(`{"username":"admin","password":%q}`, adminPassword), nil); status != http.StatusOK {
@@ -396,7 +396,6 @@ func TestRateLimitEnforcedReplayFreeAndAudited_AC1_AC3_AC4_AC5_AC6(t *testing.T)
 	}
 	// Pause.
 	s.do(t, http.MethodPut, "/v1/operator/producers/"+p.ID+"/limits", `{"rate_per_minute":0,"burst":1,"daily_quota":null}`)
-	mustExec(t, f, `UPDATE producer_rate_state SET tokens=0`)
 	if status, header, _ = send(p.APIKey, "paused-key-1"); status != http.StatusTooManyRequests || header.Get("Retry-After") != "60" {
 		t.Fatalf("paused producer = %d retry=%q", status, header.Get("Retry-After"))
 	}
@@ -504,5 +503,21 @@ func TestInitialUserSeedingAndConsoleDisabled_AC5(t *testing.T) {
 	_ = f.pool.QueryRow(context.Background(), `SELECT count(*),max(password_hash) FROM console_users`).Scan(&count, &hash)
 	if count != 1 || !strings.HasPrefix(hash, "pbkdf2-sha256$") || strings.Contains(hash, adminPassword) {
 		t.Fatalf("stored credential: count=%d hash=%q", count, hash)
+	}
+}
+
+func TestUnknownUsernamesAreThrottledToo(t *testing.T) {
+	f, _ := producerFixture(t)
+	for range 5 {
+		if status, _, _ := f.raw(t, http.MethodPost, "/v1/auth/login", `{"username":"ghost","password":"guess"}`, nil); status != http.StatusUnauthorized {
+			t.Fatalf("guess = %d", status)
+		}
+	}
+	status, header, _ := f.raw(t, http.MethodPost, "/v1/auth/login", `{"username":"ghost","password":"guess"}`, nil)
+	if status != http.StatusTooManyRequests || header.Get("Retry-After") == "" {
+		t.Fatalf("unknown username was not throttled: %d %q", status, header.Get("Retry-After"))
+	}
+	if status, _, _ := f.raw(t, http.MethodPost, "/v1/auth/login", `{"username":"other","password":"guess"}`, nil); status != http.StatusUnauthorized {
+		t.Fatalf("another name must still answer normally: %d", status)
 	}
 }

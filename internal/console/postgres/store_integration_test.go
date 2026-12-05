@@ -69,31 +69,54 @@ func TestUsersFailuresLockAndSessions(t *testing.T) {
 		t.Fatalf("count: %d %v", count, err)
 	}
 	for i := 1; i < console.MaxFailures; i++ {
-		if err := store.RecordFailure(ctx, user.ID); err != nil {
+		if err := store.RecordFailure(ctx, "admin"); err != nil {
 			t.Fatal(err)
 		}
-		if account, _ := store.AccountByName(ctx, "admin"); account.LockedFor != 0 {
+		if wait, _ := store.Throttle(ctx, "admin"); wait != 0 {
 			t.Fatalf("locked after %d failures", i)
 		}
 	}
-	if err := store.RecordFailure(ctx, user.ID); err != nil {
+	if err := store.RecordFailure(ctx, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	account, err := store.AccountByName(ctx, "admin")
-	if err != nil || account.LockedFor < 1 || account.LockedFor > console.LockSeconds || account.PasswordHash != "hash-1" {
-		t.Fatalf("lock: %+v %v", account, err)
+	if wait, err := store.Throttle(ctx, "admin"); err != nil || wait < 1 || wait > console.LockSeconds {
+		t.Fatalf("lock: %d %v", wait, err)
 	}
-	if err := store.ClearFailures(ctx, user.ID); err != nil {
+	if wait, _ := store.Throttle(ctx, "someone-else"); wait != 0 {
+		t.Fatal("one username's failures locked another")
+	}
+	if err := store.ClearFailures(ctx, "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if account, _ = store.AccountByName(ctx, "admin"); account.LockedFor != 0 {
+	if wait, _ := store.Throttle(ctx, "admin"); wait != 0 {
 		t.Fatal("lock survived a successful sign-in")
 	}
-	first, second := [32]byte{1}, [32]byte{2}
-	if err := store.CreateSession(ctx, user.ID, first, time.Hour); err != nil {
+	// Failures of unknown usernames count toward the global limit.
+	if _, err := pool.Exec(ctx, `INSERT INTO console_login_failures(username) SELECT 'guess' || g FROM generate_series(1,$1) g`, console.GlobalFailures); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CreateSession(ctx, user.ID, second, time.Hour); err != nil {
+	if wait, err := store.Throttle(ctx, "fresh-name"); err != nil || wait < 1 {
+		t.Fatalf("global lock: %d %v", wait, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE console_login_failures SET at = now() - interval '11 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordFailure(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	var kept int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM console_login_failures`).Scan(&kept)
+	if kept != 1 {
+		t.Fatalf("old failures were not dropped: %d", kept)
+	}
+	if wait, _ := store.Throttle(ctx, "fresh-name"); wait != 0 {
+		t.Fatal("expired failures still lock")
+	}
+	first, second := [32]byte{1}, [32]byte{2}
+	if err := store.CreateSession(ctx, user.ID, "hash-1", first, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateSession(ctx, user.ID, "hash-1", second, time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := store.SessionUser(ctx, first, time.Hour); err != nil || got.Username != "admin" || got.ID != user.ID {
@@ -118,13 +141,16 @@ func TestUsersFailuresLockAndSessions(t *testing.T) {
 		t.Fatalf("expired session accepted: %v", err)
 	}
 	third := [32]byte{3}
-	if err := store.CreateSession(ctx, user.ID, third, time.Hour); err != nil {
+	if err := store.CreateSession(ctx, user.ID, "hash-1", third, time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	var expired int
 	_ = pool.QueryRow(ctx, `SELECT count(*) FROM console_sessions WHERE token_hash=$1`, second[:]).Scan(&expired)
 	if expired != 0 {
 		t.Fatal("expired session was not removed")
+	}
+	if err := store.CreateSession(ctx, user.ID, "stale-hash", [32]byte{7}, time.Hour); !errors.Is(err, console.ErrNotFound) {
+		t.Fatalf("a session for a replaced password was stored: %v", err)
 	}
 	if err := store.SetPassword(ctx, user.ID, "hash-new", first); err != nil {
 		t.Fatal(err)
@@ -150,7 +176,7 @@ func TestStoreFailures(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DROP TABLE console_sessions`); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CreateSession(ctx, user.ID, [32]byte{1}, time.Hour); err == nil {
+	if err := store.CreateSession(ctx, user.ID, "hash", [32]byte{1}, time.Hour); err == nil {
 		t.Fatal("session created without its table")
 	}
 	if err := store.SetPassword(ctx, user.ID, "new", [32]byte{1}); err == nil {
@@ -168,7 +194,7 @@ func TestStoreFailures(t *testing.T) {
 	if _, err := pool.Exec(ctx, `CREATE TABLE console_sessions (token_hash bytea PRIMARY KEY, user_id uuid, created_at timestamptz DEFAULT now(), expires_at timestamptz NOT NULL CHECK (expires_at < now()))`); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CreateSession(ctx, user.ID, [32]byte{1}, time.Hour); err == nil {
+	if err := store.CreateSession(ctx, user.ID, "hash", [32]byte{1}, time.Hour); err == nil {
 		t.Fatal("insert failure ignored")
 	}
 	pool.Close()
@@ -181,11 +207,14 @@ func TestStoreFailures(t *testing.T) {
 	if _, err := store.CreateUser(ctx, "other", "h"); err == nil || errors.Is(err, console.ErrDuplicate) {
 		t.Fatalf("closed pool: create %v", err)
 	}
-	if err := store.RecordFailure(ctx, user.ID); err == nil {
+	if err := store.RecordFailure(ctx, "admin"); err == nil {
 		t.Fatal("closed pool: failure")
 	}
-	if err := store.ClearFailures(ctx, user.ID); err == nil {
+	if err := store.ClearFailures(ctx, "admin"); err == nil {
 		t.Fatal("closed pool: clear")
+	}
+	if _, err := store.Throttle(ctx, "admin"); err == nil {
+		t.Fatal("closed pool: throttle")
 	}
 	if _, err := store.SessionUser(ctx, [32]byte{1}, time.Hour); err == nil || errors.Is(err, console.ErrNotFound) {
 		t.Fatalf("closed pool: session %v", err)

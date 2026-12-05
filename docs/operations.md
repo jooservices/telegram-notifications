@@ -61,6 +61,8 @@ A producer can hold several active keys, so rotation needs no downtime. In the c
 3. **Verify.** Check that the producer submits with the new key: `GET /v1/operator/producers/{id}/keys` shows `last_used_at` of the new key move (it is updated at most once a minute).
 4. **Revoke the old key.** `POST /v1/operator/producers/{id}/keys/{keyId}/revoke`. It is rejected on its next request with 401; other keys are unaffected and repeating the call is safe.
 
+**Rollback.** Do not start the previous release after keys were issued or revoked here: it knows only the single key in `notification_producers.key_hash`, so it would reject every newly issued key. A key carried over from that release is cleared from the column when you revoke it, so it stays revoked. Fix forward instead.
+
 **Recovery.** If the new key was lost or leaked before step 4, revoke it and issue another; the old key kept working. If a key is compromised, revoke that key at once. For an emergency stop of every key of a producer use `POST /v1/operator/producers/{id}/disable`, or pause it with a rate of 0 (below). `OPERATOR_API_KEY` is rotated separately: generate a new value, update the protected environment file, restart the API, update scripts, then delete the old value; it is not shown in the console.
 
 ## Producer rate limits

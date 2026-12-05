@@ -7,6 +7,7 @@ import Tabs from "@mui/material/Tabs";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import { api } from "../api/endpoints";
+import { messageOf } from "../api/client";
 import type { ProducerKey, ProducerSummary } from "../api/types";
 import { useResource } from "../api/useResource";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -65,7 +66,7 @@ function GrantsTab({ producer }: { producer: ProducerSummary }) {
     { id: "channel", header: "Channel", value: (g) => g.destination_name || g.chat_id },
     { id: "bot", header: "Bot", value: (g) => g.bot_username, render: (g) => `@${g.bot_username}` },
     { id: "status", header: "Status", value: (g) => g.status, render: (g) => <StatusBadge status={g.status} /> },
-    { id: "actions", header: "", sortable: false, align: "right", render: (g) => g.status === "active" ? <Button size="small" color="error" onClick={async () => { await api.revokeGrant(g.id); notify("Grant revoked"); grants.reload(); }}>Revoke</Button> : null },
+    { id: "actions", header: "", sortable: false, align: "right", render: (g) => g.status === "active" ? <Button size="small" color="error" onClick={async () => { try { await api.revokeGrant(g.id); notify("Grant revoked"); grants.reload(); } catch (e) { notify(messageOf(e), "error"); } }}>Revoke</Button> : null },
   ];
   return <DataTable columns={grantColumns} rows={mine} rowKey={(g) => g.id} empty={{ title: "No grants", hint: "Create one on the Access grants page." }} />;
 }

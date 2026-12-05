@@ -29,7 +29,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => { controller.abort(); window.removeEventListener(sessionExpired, expired); };
   }, []);
   const login = useCallback(async (username: string, password: string) => setUser(await api.login(username, password)), []);
-  const logout = useCallback(async () => { await api.logout(); setUser(null); }, []);
+  // An expired session makes the call fail; the person still leaves, so the screen never stays signed in.
+  const logout = useCallback(async () => { await api.logout().catch(() => undefined); setUser(null); }, []);
   const value = useMemo(() => ({ user, login, logout }), [user, login, logout]);
   if (!checked) return <Loading />;
   return <Context.Provider value={value}>{children}</Context.Provider>;

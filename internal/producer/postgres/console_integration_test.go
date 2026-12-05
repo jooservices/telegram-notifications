@@ -349,3 +349,35 @@ func TestCreateProducerFailsWithoutKeyTable(t *testing.T) {
 		t.Fatal("producer persisted without its first key")
 	}
 }
+
+func TestRevokingACarriedOverKeyClearsTheLegacyColumn(t *testing.T) {
+	store, pool, identity, _, _ := fixture(t)
+	ctx := context.Background()
+	legacy, err := store.ListKeys(ctx, identity.ID)
+	if err != nil || len(legacy) != 1 {
+		t.Fatalf("fixture key: %v %v", legacy, err)
+	}
+	other, err := store.IssueKey(ctx, identity.ID, [32]byte{6}, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE notification_producers SET key_hash=$2 WHERE id=$1`, identity.ID, []byte{1, 1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE producer_keys SET key_hash=$2 WHERE id=$1`, legacy[0].ID, []byte{1, 1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RevokeKey(ctx, identity.ID, other.ID, "a"); err != nil {
+		t.Fatal(err)
+	}
+	var column []byte
+	if err := pool.QueryRow(ctx, `SELECT key_hash FROM notification_producers WHERE id=$1`, identity.ID).Scan(&column); err != nil || len(column) == 0 {
+		t.Fatalf("revoking a different key must leave the legacy column alone: %v %v", column, err)
+	}
+	if _, err := store.RevokeKey(ctx, identity.ID, legacy[0].ID, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT key_hash FROM notification_producers WHERE id=$1`, identity.ID).Scan(&column); err != nil || column != nil {
+		t.Fatalf("revoked legacy key stays valid for the previous release: %v %v", column, err)
+	}
+}

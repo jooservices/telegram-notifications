@@ -19,7 +19,7 @@ export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, deps: 
     const controller = new AbortController();
     setLoading(true);
     load(controller.signal)
-      .then((value) => { setData(value); setError(null); })
+      .then((value) => { if (!controller.signal.aborted) { setData(value); setError(null); } })
       .catch((e: unknown) => { if (!controller.signal.aborted) setError(messageOf(e)); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();

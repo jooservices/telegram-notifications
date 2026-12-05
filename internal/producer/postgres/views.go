@@ -6,13 +6,11 @@ import (
 	"github.com/jooservices/telegram-notifications/internal/producer"
 )
 
-const listLimit = 500
-
 func (s *Store) ListProducers(ctx context.Context) ([]producer.ProducerSummary, error) {
 	rows, err := s.pool.Query(ctx, `SELECT p.id::text,p.name,p.status,p.created_at,
 		count(k.id) FILTER (WHERE k.status='active'),max(k.last_used_at),p.text_retention_days,p.metadata_retention_days
 		FROM notification_producers p LEFT JOIN producer_keys k ON k.producer_id=p.id
-		GROUP BY p.id ORDER BY p.name LIMIT $1`, listLimit)
+		GROUP BY p.id ORDER BY p.name`)
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +31,7 @@ func (s *Store) ListGrants(ctx context.Context) ([]producer.GrantView, error) {
 		p.name,d.chat_id,coalesce(d.label,''),b.username
 		FROM notification_grants g JOIN notification_producers p ON p.id=g.producer_id
 		JOIN telegram_destinations d ON d.id=g.destination_id JOIN telegram_bots b ON b.id=d.bot_id
-		ORDER BY g.updated_at DESC,g.id LIMIT $1`, listLimit)
+		ORDER BY g.updated_at DESC,g.id`)
 	if err != nil {
 		return nil, err
 	}

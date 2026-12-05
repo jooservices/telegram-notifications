@@ -96,10 +96,16 @@ func (s *Store) RevokeKey(ctx context.Context, producerID, keyID, actor string) 
 	key, err := scanKey(tx.QueryRow(ctx, `UPDATE producer_keys SET status='revoked',revoked_at=now()
 		WHERE id=$1 AND producer_id=$2 AND status='active' RETURNING `+keyColumns, keyID, producerID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		current, readErr := scanKey(s.pool.QueryRow(ctx, `SELECT `+keyColumns+` FROM producer_keys WHERE id=$1 AND producer_id=$2`, keyID, producerID))
+		current, readErr := scanKey(tx.QueryRow(ctx, `SELECT `+keyColumns+` FROM producer_keys WHERE id=$1 AND producer_id=$2`, keyID, producerID))
 		return current, classify(readErr)
 	}
 	if err != nil {
+		return producer.Key{}, err
+	}
+	// A key carried over from the single-key schema also sits in notification_producers.key_hash, where the previous
+	// release would still accept it. Clear it so a revoked key stays revoked if the old binary is ever started.
+	if _, err = tx.Exec(ctx, `UPDATE notification_producers p SET key_hash=NULL
+		FROM producer_keys k WHERE k.id=$1 AND p.id=k.producer_id AND p.key_hash=k.key_hash`, keyID); err != nil {
 		return producer.Key{}, err
 	}
 	if err = audit(ctx, tx, actor, "producer_key", key.ID, "revoked"); err != nil {

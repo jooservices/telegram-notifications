@@ -191,11 +191,18 @@ CREATE TABLE IF NOT EXISTS console_users (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     username text NOT NULL UNIQUE CHECK (username ~ '^[a-z][a-z0-9_.-]{2,63}$'),
     password_hash text NOT NULL,
-    failed_attempts integer NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
-    locked_until timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- One row per failed sign-in, for any username, so unknown names are throttled too.
+CREATE TABLE IF NOT EXISTS console_login_failures (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    username text NOT NULL,
+    at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS console_login_failures_username_idx ON console_login_failures (username, at DESC);
+CREATE INDEX IF NOT EXISTS console_login_failures_at_idx ON console_login_failures (at DESC);
 
 CREATE TABLE IF NOT EXISTS console_sessions (
     token_hash bytea PRIMARY KEY,

@@ -33,7 +33,8 @@ func (s *Store) Ping(ctx context.Context) error {
 		AND to_regclass('producer_keys') IS NOT NULL
 		AND to_regclass('producer_limit_defaults') IS NOT NULL
 		AND to_regclass('console_users') IS NOT NULL
-		AND to_regclass('console_sessions') IS NOT NULL`).Scan(&ready); err != nil {
+		AND to_regclass('console_sessions') IS NOT NULL
+		AND to_regclass('console_login_failures') IS NOT NULL`).Scan(&ready); err != nil {
 		return err
 	}
 	if !ready {
@@ -191,11 +192,9 @@ func classify(err error) error {
 	return err
 }
 
-const listLimit = 500
-
 func (s *Store) ListBots(ctx context.Context) ([]registry.Bot, error) {
 	rows, err := s.pool.Query(ctx, `SELECT id::text, telegram_id, username, status, version
-		FROM telegram_bots ORDER BY username LIMIT $1`, listLimit)
+		FROM telegram_bots ORDER BY username`)
 	if err != nil {
 		return nil, err
 	}
@@ -214,7 +213,7 @@ func (s *Store) ListBots(ctx context.Context) ([]registry.Bot, error) {
 func (s *Store) ListDestinations(ctx context.Context) ([]registry.Destination, error) {
 	rows, err := s.pool.Query(ctx, `SELECT d.id::text, d.bot_id::text, d.chat_id, d.chat_type, d.status, d.version,
 		coalesce(d.label, ''), b.username FROM telegram_destinations d JOIN telegram_bots b ON b.id = d.bot_id
-		ORDER BY coalesce(d.label, d.chat_id), d.id LIMIT $1`, listLimit)
+		ORDER BY coalesce(d.label, d.chat_id), d.id`)
 	if err != nil {
 		return nil, err
 	}

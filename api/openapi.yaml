@@ -955,6 +955,12 @@ components:
         version:
           type: integer
           format: int64
+        name:
+          type: string
+          description: Optional operator-facing name.
+        bot_username:
+          type: string
+          description: Username of the destination's bot; present in list responses.
     ProducerSummary:
       type: object
       additionalProperties: false
@@ -993,32 +999,39 @@ components:
         last_used_at: {type: string, format: date-time}
         revoked_at: {type: string, format: date-time}
     IssuedKey:
-      allOf:
-        - $ref: '#/components/schemas/ProducerKey'
-        - type: object
-          required: [api_key]
-          properties:
-            api_key:
-              type: string
-              description: Shown once. Only its SHA-256 hash is stored and it can never be read again.
+      type: object
+      additionalProperties: false
+      required: [id, producer_id, status, created_at, api_key]
+      properties:
+        id: {type: string, format: uuid}
+        producer_id: {type: string, format: uuid}
+        status: {type: string, enum: [active, revoked]}
+        created_at: {type: string, format: date-time}
+        last_used_at: {type: string, format: date-time}
+        revoked_at: {type: string, format: date-time}
+        api_key:
+          type: string
+          description: Shown once. Only its SHA-256 hash is stored and it can never be read again.
     Limits:
       type: object
       additionalProperties: false
       required: [rate_per_minute, burst, daily_quota]
       properties:
-        rate_per_minute: {type: integer, minimum: 0, maximum: 100000, description: Sustained new submissions per minute; 0 pauses the producer.}
+        rate_per_minute: {type: integer, minimum: 0, maximum: 100000, description: Sustained new submissions per minute; 0 pauses the producer at once, whatever it has stored.}
         burst: {type: integer, minimum: 1, maximum: 100000, description: Submissions allowed at once before the rate applies.}
         daily_quota: {type: [integer, 'null'], minimum: 1, maximum: 100000000, description: Accepted submissions per UTC day; null means no daily cap.}
     ProducerLimits:
-      allOf:
-        - $ref: '#/components/schemas/Limits'
-        - type: object
-          required: [producer_id, name, custom, used_today]
-          properties:
-            producer_id: {type: string, format: uuid}
-            name: {type: string}
-            custom: {type: boolean, description: False while the producer follows the defaults.}
-            used_today: {type: integer, minimum: 0}
+      type: object
+      additionalProperties: false
+      required: [producer_id, name, rate_per_minute, burst, daily_quota, custom, used_today]
+      properties:
+        producer_id: {type: string, format: uuid}
+        name: {type: string}
+        rate_per_minute: {type: integer, minimum: 0, maximum: 100000, description: Sustained new submissions per minute; 0 pauses the producer at once, whatever it has stored.}
+        burst: {type: integer, minimum: 1, maximum: 100000}
+        daily_quota: {type: [integer, 'null'], minimum: 1, maximum: 100000000}
+        custom: {type: boolean, description: False while the producer follows the defaults.}
+        used_today: {type: integer, minimum: 0}
     Dashboard:
       type: object
       required: [producers, bots, destinations, queue, deliveries, totals, attention]

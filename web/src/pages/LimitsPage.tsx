@@ -13,13 +13,27 @@ import { useResource } from "../api/useResource";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import type { Column } from "../components/DataTable";
 import { FormDrawer } from "../components/FormDrawer";
+import { ErrorState } from "../components/States";
 import { useNotify } from "../components/Notify";
 import { ResourcePage } from "../components/ResourcePage";
 import { formatCount } from "../components/format";
 
 interface Draft { rate: string; burst: string; quota: string }
 const toDraft = (l: Limits): Draft => ({ rate: String(l.rate_per_minute), burst: String(l.burst), quota: l.daily_quota === null ? "" : String(l.daily_quota) });
-const toLimits = (d: Draft): Limits => ({ rate_per_minute: Number(d.rate), burst: Number(d.burst), daily_quota: d.quota.trim() === "" ? null : Number(d.quota) });
+
+// A blank or malformed field is refused here; Number("") would read as 0 and silently pause the producer.
+function parseCount(label: string, raw: string, min: number, max: number): number {
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) throw new Error(`${label} must be a whole number.`);
+  const value = Number(text);
+  if (value < min || value > max) throw new Error(`${label} must be between ${min} and ${max.toLocaleString("en-US")}.`);
+  return value;
+}
+const toLimits = (d: Draft): Limits => ({
+  rate_per_minute: parseCount("The rate", d.rate, 0, 100000),
+  burst: parseCount("The burst", d.burst, 1, 100000),
+  daily_quota: d.quota.trim() === "" ? null : parseCount("The daily quota", d.quota, 1, 100000000),
+});
 
 function LimitFields({ draft, onChange }: { draft: Draft; onChange: (d: Draft) => void }) {
   return (
@@ -72,6 +86,7 @@ export function LimitsPage() {
         <Box sx={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 2, mb: 2 }}>
           <Paper sx={{ p: 2 }}>
             <Typography variant="overline" color="text.secondary">Defaults for producers without their own policy</Typography>
+            {defaults.error && <ErrorState message={defaults.error} onRetry={defaults.reload} />}
             {d && (
               <Stack direction="row" gap={4} sx={{ my: 1 }}>
                 <div><Typography variant="h5">{formatCount(d.rate_per_minute)}</Typography><Typography variant="body2" color="text.secondary">requests / minute</Typography></div>

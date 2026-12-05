@@ -89,15 +89,16 @@ type BucketState struct {
 // retry value, or the unchanged state and the whole seconds the producer must wait. Only the daily
 // quota and the token bucket are consulted; authentication, grants and queue capacity are checked earlier.
 func Admit(limits Limits, state BucketState) (BucketState, int) {
-	tokens := math.Min(float64(limits.Burst), state.Tokens+state.ElapsedSeconds*float64(limits.RatePerMinute)/60)
+	elapsed := math.Max(0, state.ElapsedSeconds) // a slower transaction can read a clock earlier than the last write
+	tokens := math.Min(float64(limits.Burst), state.Tokens+elapsed*float64(limits.RatePerMinute)/60)
 	state.Tokens = tokens
+	if limits.RatePerMinute == 0 {
+		return state, 60 // paused: stored tokens must not let a stopped producer keep sending
+	}
 	if limits.DailyQuota != nil && state.UsedToday >= *limits.DailyQuota {
 		return state, atLeastOne(math.Ceil(state.SecondsToMidnight))
 	}
 	if tokens < 1 {
-		if limits.RatePerMinute == 0 {
-			return state, 60
-		}
 		return state, atLeastOne(math.Ceil((1 - tokens) * 60 / float64(limits.RatePerMinute)))
 	}
 	state.Tokens = tokens - 1

@@ -114,6 +114,25 @@ describe("DataTable", () => {
     expect(screen.getByText("apple").closest("tr")).toHaveClass("Mui-selected");
   });
 
+  it("selects a row with the keyboard, ignoring other keys", async () => {
+    const select = vi.fn();
+    wrap(<DataTable columns={columns} rows={rows} rowKey={(r) => r.id} empty={{ title: "x" }} onSelect={select} />);
+    const row = screen.getByText("cherry").closest("tr") as HTMLElement;
+    expect(row).toHaveAttribute("tabindex", "0");
+    row.focus();
+    await userEvent.keyboard("a");
+    expect(select).not.toHaveBeenCalled();
+    await userEvent.keyboard("{Enter}");
+    await userEvent.keyboard(" ");
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(select).toHaveBeenCalledWith(rows[2]);
+  });
+
+  it("does not make rows focusable when nothing can be selected", () => {
+    wrap(<DataTable columns={columns} rows={rows} rowKey={(r) => r.id} empty={{ title: "x" }} />);
+    expect(screen.getByText("cherry").closest("tr")).not.toHaveAttribute("tabindex");
+  });
+
   it("stays on the last page when rows shrink", async () => {
     const many: Row[] = Array.from({ length: 30 }, (_, i) => ({ id: String(i), name: `n${i}`, count: i }));
     function Harness() {
@@ -160,12 +179,29 @@ describe("dialogs", () => {
     expect(close).toHaveBeenCalledTimes(2);
   });
 
+  it("FormDrawer forgets a failure when it is cancelled", async () => {
+    const close = vi.fn();
+    const submit = vi.fn().mockRejectedValue(new Error("rejected by Telegram"));
+    function Harness() {
+      const [open, setOpen] = useState(true);
+      return <><button onClick={() => setOpen(true)}>again</button><FormDrawer open={open} title="Add" submitLabel="Save" onSubmit={submit} onClose={() => { close(); setOpen(false); }}>x</FormDrawer></>;
+    }
+    wrap(<Harness />);
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("rejected by Telegram")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: "again" }));
+    expect(await screen.findByRole("dialog", { name: "Add" })).toBeInTheDocument();
+    expect(screen.queryByText("rejected by Telegram")).toBeNull();
+  });
+
   it("FormDrawer works without a description and blocks closing while busy", async () => {
     let finish: () => void = () => undefined;
     const close = vi.fn();
     wrap(<FormDrawer open title="Busy" submitLabel="Save" onSubmit={() => new Promise<void>((r) => { finish = r; })} onClose={close}>x</FormDrawer>);
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Working…" })).toBeDisabled();
     await userEvent.keyboard("{Escape}");
     expect(close).not.toHaveBeenCalled();
     finish();

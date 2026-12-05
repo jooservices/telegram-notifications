@@ -17,7 +17,7 @@ Environment variables:
 | `DESTINATION_MIN_INTERVAL` | No | Minimum spacing between sends to one destination across all worker replicas; defaults to `2s`, allowed range `100ms`–`1m`. |
 | `MAX_SEND_ATTEMPTS` | No | Maximum actual Telegram send attempts for repeated HTTP 429; defaults to 5, allowed range 1–20. |
 | `WORKER_POLL_SECONDS` | No, worker loop only | Seconds between one-shot worker exits and the next invocation; defaults to 1, allowed integer range 1–60. |
-| `INITIAL_ADMIN_USERNAME`, `INITIAL_ADMIN_PASSWORD` | No, only together | Creates the first console account on start when no user exists. The password needs at least 12 characters; both are ignored once a user exists. |
+| `INITIAL_ADMIN_USERNAME`, `INITIAL_ADMIN_PASSWORD` | No, only together | Creates the first console account on start when no user exists; with both set, the API needs a reachable database at start and exits with its error otherwise. The password needs at least 12 characters; both are ignored once a user exists. |
 | `TELEGRAM_API_URL` | No | Bot API base URL, default `https://api.telegram.org`; set only to point tests at a mock. |
 | `SMOKE_PORT` | For smoke override | Local HTTP port, default `18080`. |
 
@@ -35,9 +35,9 @@ Registry changes are operator-only. Token rotation does not imply Telegram messa
 
 ## Operator console
 
-The console is a React and MUI application in `web/`, built by `make web` into `internal/webui/dist` and embedded into the API binary with `go:embed`, so API and UI share one origin. Run `npm run dev` in `web/` for a hot-reloading UI that proxies `/v1` to a locally running API on port 8080. `make web-test` runs the type check and the unit tests with their coverage floor; `make e2e` drives the built service with a real browser through `scripts/dev/e2e-browser`. Pages are configured from shared components (`ResourcePage`, `DataTable`, `FormDrawer`, `ConfirmDialog`, `SecretOnceDialog`, `StatusBadge`); add a page by composing them, not by copying a page. See the [operations runbook](operations.md#operator-console) for sign-in, sessions and the first account.
+The console is a React and MUI application in `web/`, built by `make web` into `internal/webui/dist` and embedded into the API binary with `go:embed`, so API and UI share one origin. Run `npm run dev` in `web/` for a hot-reloading UI that proxies `/v1` to a locally running API on port 8080. `make web-test` runs the type check and the unit tests with their coverage floor; `make e2e` runs the Playwright journey against the built service with Telegram mocked: it needs a Chromium installed for Playwright (`npx playwright install chromium` in `web/`), or, on the Workspaces machines, run it as `scripts/dev/e2e-browser --playwright 1.64.1 --reverse 18480 -- make e2e` so the browser runs on the E2E server. Pages are configured from shared components (`ResourcePage`, `DataTable`, `FormDrawer`, `ConfirmDialog`, `SecretOnceDialog`, `StatusBadge`); add a page by composing them, not by copying a page. See the [operations runbook](operations.md#operator-console) for sign-in, sessions and the first account.
 
-Browser sessions use the HttpOnly `jootn_session` cookie (`SameSite=Strict`); every state-changing request made with it must also send `X-Requested-With: jootn-console`. The bearer `OPERATOR_API_KEY` needs neither. List endpoints (`GET /v1/operator/producers`, `/bots`, `/destinations`, `/grants`) return at most 500 safe records, and `GET /v1/operator/dashboard` returns the summary behind the dashboard page.
+Browser sessions use the HttpOnly `jootn_session` cookie (`SameSite=Strict`); every state-changing request made with it must also send `X-Requested-With: jootn-console`. The bearer `OPERATOR_API_KEY` needs neither. List endpoints (`GET /v1/operator/producers`, `/bots`, `/destinations`, `/grants`) return every safe record, and `GET /v1/operator/dashboard` returns the summary behind the dashboard page.
 
 ## Producer access and submission
 

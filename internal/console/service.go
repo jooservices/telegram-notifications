@@ -30,9 +30,11 @@ func (e *LockedError) Error() string { return "account temporarily locked" }
 const (
 	// SessionTTL is the sliding lifetime of a session: every use extends it.
 	SessionTTL = 12 * time.Hour
-	// MaxFailures and LockSeconds define the lock; the store applies them in one atomic statement.
-	MaxFailures = 5
-	LockSeconds = 60
+	// MaxFailures failures of one username inside LockSeconds lock that username; GlobalFailures inside the same
+	// window lock every sign-in, so changing the username cannot dodge the limit or burn unbounded CPU.
+	MaxFailures    = 5
+	GlobalFailures = 200
+	LockSeconds    = 60
 )
 
 var usernamePattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,63}$`)
@@ -47,8 +49,6 @@ type User struct {
 type Account struct {
 	User
 	PasswordHash string
-	// LockedFor is the remaining lock in whole seconds, zero when the account is open.
-	LockedFor int
 }
 
 // Store persists accounts and sessions. Time decisions (lock end, expiry) are made by the database clock.
@@ -56,9 +56,12 @@ type Store interface {
 	AccountByName(ctx context.Context, username string) (Account, error)
 	CountUsers(ctx context.Context) (int, error)
 	CreateUser(ctx context.Context, username, passwordHash string) (User, error)
-	RecordFailure(ctx context.Context, userID string) error
-	ClearFailures(ctx context.Context, userID string) error
-	CreateSession(ctx context.Context, userID string, tokenHash [32]byte, ttl time.Duration) error
+	// Throttle returns the whole seconds a sign-in for username must wait, or zero.
+	Throttle(ctx context.Context, username string) (int, error)
+	RecordFailure(ctx context.Context, username string) error
+	ClearFailures(ctx context.Context, username string) error
+	// CreateSession stores the session only while the user's password hash is still passwordHash, else ErrNotFound.
+	CreateSession(ctx context.Context, userID, passwordHash string, tokenHash [32]byte, ttl time.Duration) error
 	SessionUser(ctx context.Context, tokenHash [32]byte, ttl time.Duration) (User, error)
 	DeleteSession(ctx context.Context, tokenHash [32]byte) error
 	SetPassword(ctx context.Context, userID, passwordHash string, keep [32]byte) error
@@ -82,25 +85,26 @@ func hashToken(token string) [32]byte { return sha256.Sum256([]byte(token)) }
 
 // Login checks the password and starts a session. The same error is returned for an unknown user and a wrong password.
 func (s *Service) Login(ctx context.Context, username, password string) (string, User, error) {
-	username = strings.ToLower(strings.TrimSpace(username))
+	username = normalizeUsername(username)
+	wait, err := s.store.Throttle(ctx, username)
+	if err != nil {
+		return "", User{}, err
+	}
+	if wait > 0 {
+		return "", User{}, &LockedError{RetryAfterSeconds: wait}
+	}
 	account, err := s.store.AccountByName(ctx, username)
 	if errors.Is(err, ErrNotFound) {
 		verifyPassword(s.dummyHash, password) // keep timing similar to a real check
-		return "", User{}, ErrInvalidCredentials
+		return "", User{}, s.failed(ctx, username)
 	}
 	if err != nil {
 		return "", User{}, err
 	}
-	if account.LockedFor > 0 {
-		return "", User{}, &LockedError{RetryAfterSeconds: account.LockedFor}
-	}
 	if !verifyPassword(account.PasswordHash, password) {
-		if err := s.store.RecordFailure(ctx, account.ID); err != nil {
-			return "", User{}, err
-		}
-		return "", User{}, ErrInvalidCredentials
+		return "", User{}, s.failed(ctx, username)
 	}
-	if err := s.store.ClearFailures(ctx, account.ID); err != nil {
+	if err := s.store.ClearFailures(ctx, username); err != nil {
 		return "", User{}, err
 	}
 	raw := make([]byte, 32)
@@ -108,10 +112,29 @@ func (s *Service) Login(ctx context.Context, username, password string) (string,
 		return "", User{}, err
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw)
-	if err := s.store.CreateSession(ctx, account.ID, hashToken(token), SessionTTL); err != nil {
+	if err := s.store.CreateSession(ctx, account.ID, account.PasswordHash, hashToken(token), SessionTTL); err != nil {
+		if errors.Is(err, ErrNotFound) { // the password changed while this sign-in was in flight
+			return "", User{}, ErrInvalidCredentials
+		}
 		return "", User{}, err
 	}
 	return token, account.User, nil
+}
+
+// failed counts one failure for username and returns the error every bad sign-in gets.
+func (s *Service) failed(ctx context.Context, username string) error {
+	if err := s.store.RecordFailure(ctx, username); err != nil {
+		return err
+	}
+	return ErrInvalidCredentials
+}
+
+func normalizeUsername(username string) string {
+	username = strings.ToLower(strings.TrimSpace(username))
+	if len(username) > 64 {
+		return username[:64]
+	}
+	return username
 }
 
 // Authenticate resolves a session token and extends its life.

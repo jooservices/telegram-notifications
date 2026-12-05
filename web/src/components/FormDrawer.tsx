@@ -20,13 +20,14 @@ interface Props {
 export function FormDrawer({ open, title, description, submitLabel, onSubmit, onClose, children }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const close = () => { setError(null); onClose(); };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
     setError(null);
     try {
       await onSubmit();
-      onClose();
+      close();
     } catch (e) {
       setError(messageOf(e));
     } finally {
@@ -34,7 +35,7 @@ export function FormDrawer({ open, title, description, submitLabel, onSubmit, on
     }
   };
   return (
-    <Drawer anchor="right" open={open} onClose={busy ? undefined : onClose} slotProps={{ paper: { role: "dialog", "aria-label": title, sx: { width: { xs: "100%", sm: 420 }, p: 3 } } }}>
+    <Drawer anchor="right" open={open} onClose={busy ? undefined : close} slotProps={{ paper: { role: "dialog", "aria-label": title, sx: { width: { xs: "100%", sm: 420 }, p: 3 } } }}>
       <form onSubmit={submit} noValidate>
         <Stack gap={2}>
           <Typography variant="h6">{title}</Typography>
@@ -42,8 +43,8 @@ export function FormDrawer({ open, title, description, submitLabel, onSubmit, on
           {children}
           {error && <Alert severity="error">{error}</Alert>}
           <Stack direction="row" justifyContent="flex-end" gap={1}>
-            <Button onClick={onClose} disabled={busy}>Cancel</Button>
-            <Button type="submit" variant="contained" disabled={busy}>{submitLabel}</Button>
+            <Button onClick={close} disabled={busy}>Cancel</Button>
+            <Button type="submit" variant="contained" disabled={busy}>{busy ? "Working…" : submitLabel}</Button>
           </Stack>
         </Stack>
       </form>

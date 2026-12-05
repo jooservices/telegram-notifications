@@ -20,10 +20,8 @@ func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 func (s *Store) AccountByName(ctx context.Context, username string) (console.Account, error) {
 	var account console.Account
-	err := s.pool.QueryRow(ctx, `SELECT id::text,username,password_hash,
-		CASE WHEN locked_until > now() THEN ceil(extract(epoch FROM locked_until-now()))::int ELSE 0 END
-		FROM console_users WHERE username=$1`, username).
-		Scan(&account.ID, &account.Username, &account.PasswordHash, &account.LockedFor)
+	err := s.pool.QueryRow(ctx, `SELECT id::text,username,password_hash FROM console_users WHERE username=$1`, username).
+		Scan(&account.ID, &account.Username, &account.PasswordHash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return console.Account{}, console.ErrNotFound
 	}
@@ -47,26 +45,43 @@ func (s *Store) CreateUser(ctx context.Context, username, passwordHash string) (
 	return user, err
 }
 
-// RecordFailure counts one failure and starts the lock on the console.MaxFailures-th, in a single statement so concurrent attempts cannot skip it.
-func (s *Store) RecordFailure(ctx context.Context, userID string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE console_users SET
-		locked_until = CASE WHEN failed_attempts + 1 >= $2 THEN now() + make_interval(secs => $3) ELSE locked_until END,
-		failed_attempts = CASE WHEN failed_attempts + 1 >= $2 THEN 0 ELSE failed_attempts + 1 END,
-		updated_at = now() WHERE id=$1`, userID, console.MaxFailures, console.LockSeconds)
+// Throttle returns how long a sign-in must wait: until the MaxFailures-th most recent failure of this username,
+// or the GlobalFailures-th most recent failure of any username, leaves the LockSeconds window.
+func (s *Store) Throttle(ctx context.Context, username string) (int, error) {
+	var wait int
+	err := s.pool.QueryRow(ctx, `SELECT greatest(
+		coalesce((SELECT ceil(extract(epoch FROM at+make_interval(secs => $3)-now()))::int FROM console_login_failures
+			WHERE username=$1 AND at > now()-make_interval(secs => $3) ORDER BY at DESC OFFSET $2-1 LIMIT 1),0),
+		coalesce((SELECT ceil(extract(epoch FROM at+make_interval(secs => $3)-now()))::int FROM console_login_failures
+			WHERE at > now()-make_interval(secs => $3) ORDER BY at DESC OFFSET $4-1 LIMIT 1),0))`,
+		username, console.MaxFailures, console.LockSeconds, console.GlobalFailures).Scan(&wait)
+	return wait, err
+}
+
+// RecordFailure stores one failure and drops records too old to matter.
+func (s *Store) RecordFailure(ctx context.Context, username string) error {
+	_, err := s.pool.Exec(ctx, `WITH old AS (DELETE FROM console_login_failures WHERE at < now()-interval '10 minutes')
+		INSERT INTO console_login_failures(username) VALUES($1)`, username)
 	return err
 }
 
-func (s *Store) ClearFailures(ctx context.Context, userID string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE console_users SET failed_attempts=0,locked_until=NULL WHERE id=$1 AND (failed_attempts<>0 OR locked_until IS NOT NULL)`, userID)
+func (s *Store) ClearFailures(ctx context.Context, username string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM console_login_failures WHERE username=$1`, username)
 	return err
 }
 
-func (s *Store) CreateSession(ctx context.Context, userID string, tokenHash [32]byte, ttl time.Duration) error {
+// CreateSession locks the user row for share while it reads the password hash, so a password change that is still
+// in flight finishes first and a session made with the old password is never stored.
+func (s *Store) CreateSession(ctx context.Context, userID, passwordHash string, tokenHash [32]byte, ttl time.Duration) error {
 	if _, err := s.pool.Exec(ctx, `DELETE FROM console_sessions WHERE expires_at < now()`); err != nil {
 		return err
 	}
-	_, err := s.pool.Exec(ctx, `INSERT INTO console_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+make_interval(secs => $3))`,
-		tokenHash[:], userID, ttl.Seconds())
+	created, err := s.pool.Exec(ctx, `INSERT INTO console_sessions(token_hash,user_id,expires_at)
+		SELECT $1,id,now()+make_interval(secs => $4) FROM console_users WHERE id=$2 AND password_hash=$3 FOR SHARE`,
+		tokenHash[:], userID, passwordHash, ttl.Seconds())
+	if err == nil && created.RowsAffected() == 0 {
+		return console.ErrNotFound
+	}
 	return err
 }
 
@@ -94,7 +109,7 @@ func (s *Store) SetPassword(ctx context.Context, userID, passwordHash string, ke
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `UPDATE console_users SET password_hash=$2,failed_attempts=0,locked_until=NULL,updated_at=now() WHERE id=$1`, userID, passwordHash); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE console_users SET password_hash=$2,updated_at=now() WHERE id=$1`, userID, passwordHash); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(ctx, `DELETE FROM console_sessions WHERE user_id=$1 AND token_hash<>$2`, userID, keep[:]); err != nil {
