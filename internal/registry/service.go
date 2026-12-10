@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -34,6 +37,9 @@ type Destination struct {
 	Type    string `json:"type"`
 	Status  string `json:"status"`
 	Version int64  `json:"version"`
+	Name    string `json:"name,omitempty"`
+	// BotUsername is filled by list reads only.
+	BotUsername string `json:"bot_username,omitempty"`
 }
 
 type BotIdentity struct {
@@ -44,6 +50,28 @@ type BotIdentity struct {
 type ChatIdentity struct {
 	ChatID string
 	Type   string
+	// Name is the optional operator-facing label stored when the destination is created.
+	Name string
+}
+
+// Rejection is a curated, secret-free reason why Telegram refused a bot or a chat. It matches its Kind with
+// errors.Is, and it is the only validation error text that reaches the operator: any other validation error is
+// reduced to the generic sentinel.
+type Rejection struct {
+	Kind   error
+	Reason string
+}
+
+func (r *Rejection) Error() string { return r.Kind.Error() + ": " + r.Reason }
+func (r *Rejection) Unwrap() error { return r.Kind }
+
+// rejected returns the Rejection inside err, or the bare sentinel when the failure carries no curated reason.
+func rejected(sentinel, err error) error {
+	var reason *Rejection
+	if errors.As(err, &reason) {
+		return reason
+	}
+	return sentinel
 }
 
 type BotSecret struct {
@@ -75,6 +103,8 @@ type Store interface {
 	ActivateDestination(context.Context, string, int64, int64, ChatIdentity) (Destination, error)
 	GetDestination(context.Context, string) (Destination, error)
 	DisableDestination(context.Context, string) (Destination, error)
+	ListBots(context.Context) ([]Bot, error)
+	ListDestinations(context.Context) ([]Destination, error)
 }
 
 type Service struct {
@@ -96,7 +126,7 @@ func (s *Service) RegisterBot(ctx context.Context, token string) (Bot, error) {
 		if errors.Is(err, ErrValidationUnavailable) {
 			return Bot{}, err
 		}
-		return Bot{}, ErrInvalidBot
+		return Bot{}, rejected(ErrInvalidBot, err)
 	}
 	sealed, err := s.box.Seal(token)
 	if err != nil {
@@ -126,7 +156,7 @@ func (s *Service) RotateBot(ctx context.Context, id, token string) (Bot, error) 
 		if errors.Is(err, ErrValidationUnavailable) {
 			return Bot{}, err
 		}
-		return Bot{}, ErrInvalidBot
+		return Bot{}, rejected(ErrInvalidBot, err)
 	}
 	sealed, err := s.box.Seal(token)
 	if err != nil {
@@ -135,8 +165,9 @@ func (s *Service) RotateBot(ctx context.Context, id, token string) (Bot, error) 
 	return s.store.ActivateRotation(ctx, id, version, identity, sealed)
 }
 
-func (s *Service) RegisterDestination(ctx context.Context, botID, chatID string) (Destination, error) {
-	if !chatIDPattern.MatchString(chatID) {
+func (s *Service) RegisterDestination(ctx context.Context, botID, chatID, name string) (Destination, error) {
+	name = strings.TrimSpace(name)
+	if !chatIDPattern.MatchString(chatID) || !validName(name) {
 		return Destination{}, ErrInvalidDestination
 	}
 	bot, err := s.store.ActiveBot(ctx, botID)
@@ -152,9 +183,29 @@ func (s *Service) RegisterDestination(ctx context.Context, botID, chatID string)
 		if errors.Is(err, ErrValidationUnavailable) {
 			return Destination{}, err
 		}
-		return Destination{}, ErrInvalidDestination
+		return Destination{}, rejected(ErrInvalidDestination, err)
 	}
+	chat.Name = name
 	return s.store.CreateDestination(ctx, botID, bot.Version, chat)
+}
+
+// validName accepts an empty name or 1-64 printable characters.
+func validName(name string) bool {
+	if utf8.RuneCountInString(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) Bots(ctx context.Context) ([]Bot, error) { return s.store.ListBots(ctx) }
+
+func (s *Service) Destinations(ctx context.Context) ([]Destination, error) {
+	return s.store.ListDestinations(ctx)
 }
 
 func (s *Service) Destination(ctx context.Context, id string) (Destination, error) {
@@ -183,7 +234,7 @@ func (s *Service) RevalidateDestination(ctx context.Context, id string) (Destina
 		if errors.Is(err, ErrValidationUnavailable) {
 			return Destination{}, err
 		}
-		return Destination{}, ErrInvalidDestination
+		return Destination{}, rejected(ErrInvalidDestination, err)
 	}
 	return s.store.ActivateDestination(ctx, id, destination.Version, bot.Version, chat)
 }

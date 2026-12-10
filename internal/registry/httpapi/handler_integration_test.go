@@ -19,19 +19,23 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jooservices/telegram-notifications/internal/console"
+	consoledb "github.com/jooservices/telegram-notifications/internal/console/postgres"
 	"github.com/jooservices/telegram-notifications/internal/producer"
 	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
 	"github.com/jooservices/telegram-notifications/internal/registry"
 	registrydb "github.com/jooservices/telegram-notifications/internal/registry/postgres"
 	"github.com/jooservices/telegram-notifications/internal/registry/telegram"
+	"github.com/jooservices/telegram-notifications/internal/summary"
 )
 
 type registryFixture struct {
-	server *httptest.Server
-	pool   *pgxpool.Pool
-	api    *httptest.Server
-	key    string
-	userID int64
+	accounts *console.Service
+	server   *httptest.Server
+	pool     *pgxpool.Pool
+	api      *httptest.Server
+	key      string
+	userID   int64
 }
 
 func newRegistryFixture(t *testing.T, telegramHandler http.Handler) registryFixture {
@@ -76,10 +80,12 @@ func newRegistryFixtureCapacity(t *testing.T, telegramHandler http.Handler, capa
 	box := registry.NewAESBox(encryptionKey)
 	mux := http.NewServeMux()
 	key := "test-only-operator-key-with-32-characters"
-	Register(mux, registry.New(store, telegram.New(telegramServer.URL), box), producer.New(producerdb.New(pool), key, capacity), key)
+	accounts := console.New(consoledb.New(pool), 1000)
+	Register(mux, registry.New(store, telegram.New(telegramServer.URL), box), producer.New(producerdb.New(pool), key, capacity), key,
+		WithConsole(accounts), WithDashboard(summary.New(pool, capacity)))
 	api := httptest.NewServer(mux)
 	t.Cleanup(api.Close)
-	return registryFixture{server: telegramServer, pool: pool, api: api, key: key, userID: time.Now().UnixNano()}
+	return registryFixture{accounts: accounts, server: telegramServer, pool: pool, api: api, key: key, userID: time.Now().UnixNano()}
 }
 
 func (f registryFixture) request(t *testing.T, method, path, body string, authorized bool) (int, string) {

@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -65,7 +66,7 @@ func TestRegistryRejectsInvalidInputsWithoutStoringTokens(t *testing.T) {
 	if store.createCount != 0 {
 		t.Fatal("invalid credential was stored")
 	}
-	if _, err := service.RegisterDestination(context.Background(), "bot-id", "bad chat"); !errors.Is(err, ErrInvalidDestination) {
+	if _, err := service.RegisterDestination(context.Background(), "bot-id", "bad chat", ""); !errors.Is(err, ErrInvalidDestination) {
 		t.Fatalf("invalid chat accepted: %v", err)
 	}
 	if _, err := service.RegisterBot(context.Background(), "valid-token"); err != nil || store.createCount != 1 {
@@ -85,7 +86,7 @@ func TestRegistryKeepsValidationErrorsSafe(t *testing.T) {
 	}
 	store.secret = BotSecret{Bot: Bot{Status: "active", TelegramID: 123, Version: 1}}
 	store.secret.Ciphertext, _ = box.Seal("secret-token")
-	if _, err := service.RegisterDestination(context.Background(), "bot-id", "-100123"); !errors.Is(err, ErrInvalidDestination) {
+	if _, err := service.RegisterDestination(context.Background(), "bot-id", "-100123", ""); !errors.Is(err, ErrInvalidDestination) {
 		t.Fatalf("unsafe destination error: %v", err)
 	}
 	unavailable := New(store, fakeTelegram{validationError: ErrValidationUnavailable}, box)
@@ -95,7 +96,7 @@ func TestRegistryKeepsValidationErrorsSafe(t *testing.T) {
 	if _, err := unavailable.RotateBot(context.Background(), "bot-id", "secret-token"); !errors.Is(err, ErrValidationUnavailable) {
 		t.Fatalf("rotation outage misclassified: %v", err)
 	}
-	if _, err := unavailable.RegisterDestination(context.Background(), "bot-id", "-100123"); !errors.Is(err, ErrValidationUnavailable) {
+	if _, err := unavailable.RegisterDestination(context.Background(), "bot-id", "-100123", ""); !errors.Is(err, ErrValidationUnavailable) {
 		t.Fatalf("destination outage misclassified: %v", err)
 	}
 }
@@ -120,12 +121,12 @@ func TestRegistryStopsOnStorageAndEncryptionFailures(t *testing.T) {
 		t.Fatalf("rotation sealing failure lost: %v", err)
 	}
 	store.activeError = ErrInactive
-	if _, err := New(store, fakeTelegram{}, box).RegisterDestination(ctx, "bot-id", "-100123"); !errors.Is(err, ErrInactive) {
+	if _, err := New(store, fakeTelegram{}, box).RegisterDestination(ctx, "bot-id", "-100123", ""); !errors.Is(err, ErrInactive) {
 		t.Fatalf("inactive bot accepted: %v", err)
 	}
 	store.activeError = nil
 	store.secret = BotSecret{Bot: Bot{ID: "bot-id", TelegramID: 123, Version: 1}, Ciphertext: []byte("invalid")}
-	if _, err := New(store, fakeTelegram{}, box).RegisterDestination(ctx, "bot-id", "-100123"); err == nil {
+	if _, err := New(store, fakeTelegram{}, box).RegisterDestination(ctx, "bot-id", "-100123", ""); err == nil {
 		t.Fatal("invalid stored credential accepted")
 	}
 	store.getError = ErrNotFound
@@ -156,5 +157,51 @@ func TestRegistryStopsOnStorageAndEncryptionFailures(t *testing.T) {
 	}
 	if destination, err := New(store, fakeTelegram{}, box).RevalidateDestination(ctx, "destination-id"); err != nil || destination.Status != "active" {
 		t.Fatalf("valid destination not reactivated: %+v %v", destination, err)
+	}
+}
+
+func TestDestinationNamesAreValidated(t *testing.T) {
+	store := &fakeStore{secret: BotSecret{Bot: Bot{ID: "bot-id", Version: 1}}}
+	box := faultBox{}
+	service := New(store, fakeTelegram{}, box)
+	for _, bad := range []string{strings.Repeat("x", 65), "line\nbreak", "tab\there"} {
+		if _, err := service.RegisterDestination(context.Background(), "bot-id", "-100123", bad); !errors.Is(err, ErrInvalidDestination) {
+			t.Fatalf("name %q accepted: %v", bad, err)
+		}
+	}
+	if !validName("") || !validName("ops alerts ✓") || !validName(strings.Repeat("é", 64)) {
+		t.Fatal("valid names were refused")
+	}
+}
+
+func TestRegistryShowsACuratedReasonButNothingElse(t *testing.T) {
+	box := NewAESBox(testKey())
+	store := &fakeStore{}
+	store.secret = BotSecret{Bot: Bot{Status: "active", TelegramID: 123, Version: 1}}
+	store.secret.Ciphertext, _ = box.Seal("secret-token")
+	for name, tc := range map[string]struct {
+		kind   error
+		call   func(*Service) error
+		reason string
+	}{
+		"register bot": {ErrInvalidBot, func(s *Service) error { _, err := s.RegisterBot(context.Background(), "t"); return err }, "token is revoked"},
+		"rotate bot":   {ErrInvalidBot, func(s *Service) error { _, err := s.RotateBot(context.Background(), "bot-id", "t"); return err }, "token is revoked"},
+		"register chat": {ErrInvalidDestination, func(s *Service) error {
+			_, err := s.RegisterDestination(context.Background(), "bot-id", "-100123", "")
+			return err
+		}, "bot cannot post"},
+		"revalidate chat": {ErrInvalidDestination, func(s *Service) error {
+			_, err := s.RevalidateDestination(context.Background(), "destination-id")
+			return err
+		}, "bot cannot post"},
+	} {
+		curated := New(store, fakeTelegram{validationError: &Rejection{Kind: tc.kind, Reason: tc.reason}}, box)
+		if err := tc.call(curated); !errors.Is(err, tc.kind) || !strings.Contains(err.Error(), tc.reason) {
+			t.Errorf("%s: the curated reason was lost: %v", name, err)
+		}
+		hidden := New(store, fakeTelegram{validationError: errors.New("secret-token rejected")}, box)
+		if err := tc.call(hidden); !errors.Is(err, tc.kind) || strings.Contains(err.Error(), "secret-token") {
+			t.Errorf("%s: an uncurated error must stay hidden: %v", name, err)
+		}
 	}
 }

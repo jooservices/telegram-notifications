@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: Telegram notifications API
-  version: 0.7.0
-  description: Health, registry, grants, durable text submission, scoped receipts, operator delivery history and retention policy.
+  version: 0.8.0
+  description: Health, registry, grants, durable text submission, scoped receipts, operator delivery history, retention policy, producer key lifecycle, per-producer rate limits and the operator console.
 paths:
   /health/live:
     get:
@@ -35,6 +35,20 @@ paths:
               schema:
                 $ref: '#/components/schemas/UnavailableStatus'
   /v1/operator/bots:
+    get:
+      operationId: listBots
+      summary: List registered bots
+      responses:
+        '200':
+          description: All records, with safe fields only.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Bot'
+        default:
+          $ref: '#/components/responses/OperatorError'
     post:
       operationId: registerBot
       summary: Validate and register a bot credential
@@ -107,6 +121,20 @@ paths:
         default:
           $ref: '#/components/responses/OperatorError'
   /v1/operator/destinations:
+    get:
+      operationId: listDestinations
+      summary: List registered destinations with their bot and optional name
+      responses:
+        '200':
+          description: All records, with safe fields only.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Destination'
+        default:
+          $ref: '#/components/responses/OperatorError'
     post:
       operationId: registerDestination
       summary: Validate and register a chat or channel for a bot
@@ -171,6 +199,20 @@ paths:
         default:
           $ref: '#/components/responses/OperatorError'
   /v1/operator/producers:
+    get:
+      operationId: listProducers
+      summary: List producers with key counts and retention
+      responses:
+        '200':
+          description: All records, with safe fields only.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProducerSummary'
+        default:
+          $ref: '#/components/responses/OperatorError'
     post:
       operationId: registerProducer
       summary: Register a producer and issue its API key once
@@ -241,6 +283,20 @@ paths:
         default:
           $ref: '#/components/responses/OperatorError'
   /v1/operator/grants:
+    get:
+      operationId: listGrants
+      summary: List grants with producer, destination and bot names
+      responses:
+        '200':
+          description: All records, with safe fields only.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/GrantView'
+        default:
+          $ref: '#/components/responses/OperatorError'
     post:
       operationId: grantDestination
       summary: Grant an active producer access to an active destination
@@ -301,6 +357,12 @@ paths:
             minimum: 1
             maximum: 100
             default: 50
+        - name: action
+          in: query
+          description: Only entries of this action, for example issued, revoked or limits_updated.
+          schema:
+            type: string
+            maxLength: 64
       responses:
         '200':
           description: Most recent audit entries, newest first.
@@ -327,6 +389,219 @@ paths:
                 $ref: '#/components/schemas/NotificationTrace'
         default:
           $ref: '#/components/responses/OperatorError'
+  /v1/operator/producers/{id}/keys:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    get:
+      operationId: listProducerKeys
+      summary: List key IDs and lifecycle timestamps of one producer; never a key or hash
+      responses:
+        '200':
+          description: Keys, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProducerKey'
+        default:
+          $ref: '#/components/responses/OperatorError'
+    post:
+      operationId: issueProducerKey
+      summary: Issue an additional key; the raw value is returned only in this response
+      responses:
+        '201':
+          description: New active key. Existing keys keep working until revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedKey'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/producers/{id}/keys/{keyId}/revoke:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+      - name: keyId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: revokeProducerKey
+      summary: Revoke one key; it is rejected on its next request and other keys keep working. Repeating is safe.
+      responses:
+        '200':
+          description: The revoked key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProducerKey'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/producers/{id}/limits:
+    parameters:
+      - $ref: '#/components/parameters/IdentityID'
+    get:
+      operationId: getProducerLimits
+      summary: Read the effective limits of a producer and its usage today
+      responses:
+        '200':
+          description: Effective limits; custom is false while the producer follows the defaults.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProducerLimits'
+        default:
+          $ref: '#/components/responses/OperatorError'
+    put:
+      operationId: setProducerLimits
+      summary: Set the limits of one producer; a rate of 0 pauses it
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Limits'
+      responses:
+        '200':
+          description: The producer's new effective limits.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProducerLimits'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/limits:
+    get:
+      operationId: listLimits
+      summary: List the effective limits and usage today of every producer
+      responses:
+        '200':
+          description: One entry per producer.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProducerLimits'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/limits/defaults:
+    get:
+      operationId: getLimitDefaults
+      summary: Read the limits that apply to producers without their own policy
+      responses:
+        '200':
+          description: Default limits.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Limits'
+        default:
+          $ref: '#/components/responses/OperatorError'
+    put:
+      operationId: setLimitDefaults
+      summary: Change the default limits
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Limits'
+      responses:
+        '200':
+          description: Default limits now in force.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Limits'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/operator/dashboard:
+    get:
+      operationId: getDashboard
+      summary: Object counts, queue use, 24-hour delivery summary and items needing attention
+      responses:
+        '200':
+          description: Dashboard summary without secrets or message text.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Dashboard'
+        default:
+          $ref: '#/components/responses/OperatorError'
+  /v1/auth/login:
+    post:
+      operationId: login
+      summary: Sign in to the console; sets the HttpOnly session cookie
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginInput'
+      responses:
+        '200':
+          description: Signed in.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          description: Wrong username or password; the response never says which.
+        '429':
+          description: Five consecutive failures lock the account for 60 seconds. Retry-After gives the wait.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+  /v1/auth/logout:
+    post:
+      operationId: logout
+      summary: End the current session
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: Signed out.
+        '401':
+          description: No valid session.
+  /v1/auth/me:
+    get:
+      operationId: getCurrentUser
+      summary: Read the signed-in user
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: The signed-in user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401':
+          description: No valid session.
+  /v1/auth/password:
+    post:
+      operationId: changePassword
+      summary: Change the password of the signed-in user and end their other sessions
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordInput'
+      responses:
+        '200':
+          description: Password changed.
+        '401':
+          description: The current password is wrong or there is no valid session.
+        '422':
+          description: The new password is shorter than 12 or longer than 256 characters.
   /v1/producer/notifications:
     post:
       operationId: submitNotification
@@ -354,6 +629,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NotificationReceipt'
+        '429':
+          description: The producer is over its rate limit or daily quota. Nothing is stored. Retry-After gives the whole seconds to wait; a replay of an accepted idempotency key is never limited.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                minimum: 1
         default:
           $ref: '#/components/responses/OperatorError'
   /v1/producer/notifications/{id}:
@@ -375,8 +657,14 @@ paths:
           $ref: '#/components/responses/OperatorError'
 security:
   - operatorBearer: []
+  - sessionCookie: []
 components:
   securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: jootn_session
+      description: 'Console session. Every state-changing request made with it must also send the header X-Requested-With: jootn-console.'
     operatorBearer:
       type: http
       scheme: bearer
@@ -479,7 +767,7 @@ components:
           description: Operator credential fingerprint or worker identity; never a credential.
         target_type:
           type: string
-          enum: [producer, grant, bot, destination, notification]
+          enum: [producer, producer_key, limit_defaults, grant, bot, destination, notification]
         target_id:
           type: string
           format: uuid
@@ -616,6 +904,10 @@ components:
       additionalProperties: false
       required: [bot_id, chat_id]
       properties:
+        name:
+          type: string
+          maxLength: 64
+          description: Optional operator-facing name; never used for delivery.
         bot_id:
           type: string
           format: uuid
@@ -663,6 +955,150 @@ components:
         version:
           type: integer
           format: int64
+        name:
+          type: string
+          description: Optional operator-facing name.
+        bot_username:
+          type: string
+          description: Username of the destination's bot; present in list responses.
+    ProducerSummary:
+      type: object
+      additionalProperties: false
+      required: [id, name, status, created_at, active_keys, text_days, metadata_days]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        status: {type: string, enum: [active, disabled]}
+        created_at: {type: string, format: date-time}
+        active_keys: {type: integer, minimum: 0}
+        last_key_use: {type: string, format: date-time}
+        text_days: {type: integer}
+        metadata_days: {type: integer}
+    GrantView:
+      type: object
+      additionalProperties: false
+      required: [id, producer_id, destination_id, status, producer_name, chat_id, bot_username]
+      properties:
+        id: {type: string, format: uuid}
+        producer_id: {type: string, format: uuid}
+        destination_id: {type: string, format: uuid}
+        status: {type: string, enum: [active, revoked]}
+        producer_name: {type: string}
+        chat_id: {type: string}
+        destination_name: {type: string}
+        bot_username: {type: string}
+    ProducerKey:
+      type: object
+      additionalProperties: false
+      required: [id, producer_id, status, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        producer_id: {type: string, format: uuid}
+        status: {type: string, enum: [active, revoked]}
+        created_at: {type: string, format: date-time}
+        last_used_at: {type: string, format: date-time}
+        revoked_at: {type: string, format: date-time}
+    IssuedKey:
+      type: object
+      additionalProperties: false
+      required: [id, producer_id, status, created_at, api_key]
+      properties:
+        id: {type: string, format: uuid}
+        producer_id: {type: string, format: uuid}
+        status: {type: string, enum: [active, revoked]}
+        created_at: {type: string, format: date-time}
+        last_used_at: {type: string, format: date-time}
+        revoked_at: {type: string, format: date-time}
+        api_key:
+          type: string
+          description: Shown once. Only its SHA-256 hash is stored and it can never be read again.
+    Limits:
+      type: object
+      additionalProperties: false
+      required: [rate_per_minute, burst, daily_quota]
+      properties:
+        rate_per_minute: {type: integer, minimum: 0, maximum: 100000, description: Sustained new submissions per minute; 0 pauses the producer at once, whatever it has stored.}
+        burst: {type: integer, minimum: 1, maximum: 100000, description: Submissions allowed at once before the rate applies.}
+        daily_quota: {type: [integer, 'null'], minimum: 1, maximum: 100000000, description: Accepted submissions per UTC day; null means no daily cap.}
+    ProducerLimits:
+      type: object
+      additionalProperties: false
+      required: [producer_id, name, rate_per_minute, burst, daily_quota, custom, used_today]
+      properties:
+        producer_id: {type: string, format: uuid}
+        name: {type: string}
+        rate_per_minute: {type: integer, minimum: 0, maximum: 100000, description: Sustained new submissions per minute; 0 pauses the producer at once, whatever it has stored.}
+        burst: {type: integer, minimum: 1, maximum: 100000}
+        daily_quota: {type: [integer, 'null'], minimum: 1, maximum: 100000000}
+        custom: {type: boolean, description: False while the producer follows the defaults.}
+        used_today: {type: integer, minimum: 0}
+    Dashboard:
+      type: object
+      required: [producers, bots, destinations, queue, deliveries, totals, attention]
+      properties:
+        producers: {$ref: '#/components/schemas/Counts'}
+        bots: {$ref: '#/components/schemas/Counts'}
+        destinations: {$ref: '#/components/schemas/Counts'}
+        queue:
+          type: object
+          required: [pending, max]
+          properties:
+            pending: {type: integer}
+            max: {type: integer}
+        deliveries:
+          type: array
+          description: Hourly buckets of the last 24 hours, by completion time.
+          items:
+            type: object
+            required: [hour, delivered, failed, uncertain]
+            properties:
+              hour: {type: string, format: date-time}
+              delivered: {type: integer}
+              failed: {type: integer}
+              uncertain: {type: integer}
+        totals:
+          type: object
+          required: [delivered, failed, uncertain]
+          properties:
+            delivered: {type: integer}
+            failed: {type: integer}
+            uncertain: {type: integer}
+        attention:
+          type: array
+          items:
+            type: object
+            required: [kind, subject]
+            properties:
+              kind: {type: string, enum: [destination_disabled, quota_high, uncertain]}
+              subject: {type: string}
+              detail: {type: string}
+    Counts:
+      type: object
+      required: [total, active, disabled]
+      properties:
+        total: {type: integer}
+        active: {type: integer}
+        disabled: {type: integer}
+    LoginInput:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username: {type: string}
+        password: {type: string, format: password}
+    ChangePasswordInput:
+      type: object
+      additionalProperties: false
+      required: [current_password, new_password]
+      properties:
+        current_password: {type: string, format: password}
+        new_password: {type: string, format: password, minLength: 12, maxLength: 256}
+    User:
+      type: object
+      additionalProperties: false
+      required: [username]
+      properties:
+        username: {type: string}
     Error:
       type: object
       additionalProperties: false
