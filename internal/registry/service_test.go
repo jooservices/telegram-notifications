@@ -173,3 +173,35 @@ func TestDestinationNamesAreValidated(t *testing.T) {
 		t.Fatal("valid names were refused")
 	}
 }
+
+func TestRegistryShowsACuratedReasonButNothingElse(t *testing.T) {
+	box := NewAESBox(testKey())
+	store := &fakeStore{}
+	store.secret = BotSecret{Bot: Bot{Status: "active", TelegramID: 123, Version: 1}}
+	store.secret.Ciphertext, _ = box.Seal("secret-token")
+	for name, tc := range map[string]struct {
+		kind   error
+		call   func(*Service) error
+		reason string
+	}{
+		"register bot": {ErrInvalidBot, func(s *Service) error { _, err := s.RegisterBot(context.Background(), "t"); return err }, "token is revoked"},
+		"rotate bot":   {ErrInvalidBot, func(s *Service) error { _, err := s.RotateBot(context.Background(), "bot-id", "t"); return err }, "token is revoked"},
+		"register chat": {ErrInvalidDestination, func(s *Service) error {
+			_, err := s.RegisterDestination(context.Background(), "bot-id", "-100123", "")
+			return err
+		}, "bot cannot post"},
+		"revalidate chat": {ErrInvalidDestination, func(s *Service) error {
+			_, err := s.RevalidateDestination(context.Background(), "destination-id")
+			return err
+		}, "bot cannot post"},
+	} {
+		curated := New(store, fakeTelegram{validationError: &Rejection{Kind: tc.kind, Reason: tc.reason}}, box)
+		if err := tc.call(curated); !errors.Is(err, tc.kind) || !strings.Contains(err.Error(), tc.reason) {
+			t.Errorf("%s: the curated reason was lost: %v", name, err)
+		}
+		hidden := New(store, fakeTelegram{validationError: errors.New("secret-token rejected")}, box)
+		if err := tc.call(hidden); !errors.Is(err, tc.kind) || strings.Contains(err.Error(), "secret-token") {
+			t.Errorf("%s: an uncurated error must stay hidden: %v", name, err)
+		}
+	}
+}

@@ -162,3 +162,57 @@ func TestTelegramRejectsFailedChatAndMembershipChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestTelegramRefusalsCarryACuratedReasonNeverTelegramsOwnWords(t *testing.T) {
+	reply := func(path, body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, path) {
+				_, _ = fmt.Fprint(w, body)
+				return
+			}
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/getChat"):
+				_, _ = fmt.Fprint(w, `{"ok":true,"result":{"id":-100123,"type":"supergroup","permissions":{"can_send_messages":false}}}`)
+			case strings.HasSuffix(r.URL.Path, "/getChatMember"):
+				_, _ = fmt.Fprint(w, `{"ok":true,"result":{"status":"member"}}`)
+			}
+		}))
+	}
+	cases := []struct {
+		name, path, body, want string
+		bot                    bool
+	}{
+		{"token refused", "/getMe", `{"ok":false,"description":"Unauthorized: secret-token is revoked"}`, "Telegram did not accept this bot token", true},
+		{"not a bot", "/getMe", `{"ok":true,"result":{"id":1,"is_bot":false}}`, "does not belong to a bot", true},
+		{"chat unknown", "/getChat", `{"ok":false,"description":"Bad Request: chat not found"}`, "cannot find this chat", false},
+		{"chat type", "/getChat", `{"ok":true,"result":{"id":5,"type":"bogus"}}`, "this kind of chat", false},
+		{"membership unknown", "/getChatMember", `{"ok":false,"description":"Forbidden"}`, "cannot confirm the bot's membership", false},
+		{"cannot post", "/getChatMember", `{"ok":true,"result":{"status":"member"}}`, "the bot cannot post in this chat", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := reply(tc.path, tc.body)
+			defer server.Close()
+			var err error
+			if tc.bot {
+				_, err = New(server.URL).ValidateBot(context.Background(), "secret-token")
+			} else {
+				_, err = New(server.URL).ValidateDestination(context.Background(), "secret-token", "@room", 9)
+			}
+			var rejection *registry.Rejection
+			if !errors.As(err, &rejection) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want a rejection about %q, got %v", tc.want, err)
+			}
+			if strings.Contains(err.Error(), "secret-token") || strings.Contains(err.Error(), "revoked") || strings.Contains(err.Error(), "Bad Request") {
+				t.Fatalf("Telegram's own text or the token leaked: %v", err)
+			}
+			wantKind := registry.ErrInvalidDestination
+			if tc.bot {
+				wantKind = registry.ErrInvalidBot
+			}
+			if !errors.Is(err, wantKind) {
+				t.Fatalf("the rejection must still match %v: %v", wantKind, err)
+			}
+		})
+	}
+}

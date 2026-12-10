@@ -52,9 +52,10 @@ func (s *Store) CreateFirstUser(ctx context.Context, username, passwordHash stri
 
 // Reserve counts an attempt and tests the throttle in one critical section: the advisory lock serialises every
 // reservation, so simultaneous attempts cannot all pass the check before any of them is counted. The wait is
-// until the MaxFailures-th most recent attempt of this username, or the GlobalFailures-th of any username, leaves the
-// LockSeconds window. The transaction is read committed whatever the session default is, so each statement sees what
-// the previous holder of the lock committed.
+// until the MaxFailures-th most recent attempt of this username leaves the LockSeconds window. Time comes from
+// clock_timestamp(), not now(): a request that queued behind the lock must judge the window by the clock at the
+// moment it holds the lock, not by when its transaction began. The transaction is read committed whatever the
+// session default is, so each statement sees what the previous holder of the lock committed.
 func (s *Store) Reserve(ctx context.Context, username string) (int, error) {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
@@ -65,21 +66,18 @@ func (s *Store) Reserve(ctx context.Context, username string) (int, error) {
 		return 0, err
 	}
 	var wait int
-	if err = tx.QueryRow(ctx, `SELECT greatest(
-		coalesce((SELECT ceil(extract(epoch FROM at+make_interval(secs => $3)-now()))::int FROM console_login_failures
-			WHERE username=$1 AND at > now()-make_interval(secs => $3) ORDER BY at DESC OFFSET $2-1 LIMIT 1),0),
-		coalesce((SELECT ceil(extract(epoch FROM at+make_interval(secs => $3)-now()))::int FROM console_login_failures
-			WHERE at > now()-make_interval(secs => $3) ORDER BY at DESC OFFSET $4-1 LIMIT 1),0))`,
-		username, console.MaxFailures, console.LockSeconds, console.GlobalFailures).Scan(&wait); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT coalesce((SELECT ceil(extract(epoch FROM at+make_interval(secs => $3)-clock_timestamp()))::int
+			FROM console_login_failures WHERE username=$1 AND at > clock_timestamp()-make_interval(secs => $3)
+			ORDER BY at DESC OFFSET $2-1 LIMIT 1),0)`, username, console.MaxFailures, console.LockSeconds).Scan(&wait); err != nil {
 		return 0, err
 	}
 	if wait > 0 {
 		return wait, tx.Commit(ctx)
 	}
-	if _, err = tx.Exec(ctx, `DELETE FROM console_login_failures WHERE at < now()-interval '10 minutes'`); err != nil {
+	if _, err = tx.Exec(ctx, `DELETE FROM console_login_failures WHERE at < clock_timestamp()-interval '10 minutes'`); err != nil {
 		return 0, err
 	}
-	if _, err = tx.Exec(ctx, `INSERT INTO console_login_failures(username) VALUES($1)`, username); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO console_login_failures(username,at) VALUES($1,clock_timestamp())`, username); err != nil {
 		return 0, err
 	}
 	return 0, tx.Commit(ctx)

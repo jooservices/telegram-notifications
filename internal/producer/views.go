@@ -24,7 +24,7 @@ type GrantView struct {
 	BotUsername     string `json:"bot_username"`
 }
 
-// ViewStore reads list views. All reads are bounded and return safe fields only.
+// ViewStore reads list views. Each returns every record, in a stable order, with safe fields only.
 type ViewStore interface {
 	ListProducers(ctx context.Context) ([]ProducerSummary, error)
 	ListGrants(ctx context.Context) ([]GrantView, error)

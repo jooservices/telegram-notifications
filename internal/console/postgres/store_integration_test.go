@@ -96,12 +96,12 @@ func TestUsersFailuresLockAndSessions(t *testing.T) {
 	if wait, _ := store.Reserve(ctx, "admin"); wait != 0 {
 		t.Fatal("lock survived a successful sign-in")
 	}
-	// Attempts of unknown usernames count toward the global limit.
-	if _, err := pool.Exec(ctx, `INSERT INTO console_login_failures(username) SELECT 'guess' || g FROM generate_series(1,$1) g`, console.GlobalFailures); err != nil {
+	// Attempts under other usernames never lock this one: that would let anyone lock every operator out.
+	if _, err := pool.Exec(ctx, `INSERT INTO console_login_failures(username) SELECT 'guess' || g FROM generate_series(1,300) g`); err != nil {
 		t.Fatal(err)
 	}
-	if wait, err := store.Reserve(ctx, "fresh-name"); err != nil || wait < 1 {
-		t.Fatalf("global lock: %d %v", wait, err)
+	if wait, err := store.Reserve(ctx, "fresh-name"); err != nil || wait != 0 {
+		t.Fatalf("an unrelated username was locked: %d %v", wait, err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE console_login_failures SET at = now() - interval '11 minutes'`); err != nil {
 		t.Fatal(err)

@@ -207,3 +207,19 @@ func TestSignedInUserSeesStoreFailuresAndBadBodies(t *testing.T) {
 		t.Fatalf("logout store failure = %d", r.Code)
 	}
 }
+
+func TestLimitsBodiesMustBeComplete(t *testing.T) {
+	mux := http.NewServeMux()
+	Register(mux, registry.New(nil, nil, nil), nil, "test-only-operator-key-with-32-characters")
+	auth := map[string]string{"Authorization": operatorBearer}
+	for path, method := range map[string]string{"/v1/operator/producers/" + nilID + "/limits": "PUT", "/v1/operator/limits/defaults": "PUT"} {
+		for _, body := range []string{`{}`, `{"burst":1,"daily_quota":null}`, `{"rate_per_minute":1,"daily_quota":null}`, `{"rate_per_minute":1,"burst":1}`} {
+			if r := call(mux, method, path, body, auth); r.Code != http.StatusUnprocessableEntity {
+				t.Errorf("%s %s with %s = %d %s", method, path, body, r.Code, r.Body.String())
+			}
+		}
+		if r := call(mux, method, path, `{"rate_per_minute":1,"burst":1,"daily_quota":"many"}`, auth); r.Code != http.StatusBadRequest {
+			t.Errorf("%s %s with a text quota = %d", method, path, r.Code)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jooservices/telegram-notifications/internal/producer"
 	"github.com/jooservices/telegram-notifications/internal/summary"
@@ -421,7 +422,7 @@ func TestRateLimitEnforcedReplayFreeAndAudited_AC1_AC3_AC4_AC5_AC6(t *testing.T)
 	if status, _ := s.do(t, http.MethodGet, "/v1/operator/producers/00000000-0000-0000-0000-000000000000/limits", ""); status != http.StatusNotFound {
 		t.Fatalf("unknown producer limits = %d", status)
 	}
-	if status, _ := s.do(t, http.MethodPut, "/v1/operator/producers/00000000-0000-0000-0000-000000000000/limits", `{"rate_per_minute":1,"burst":1}`); status != http.StatusNotFound {
+	if status, _ := s.do(t, http.MethodPut, "/v1/operator/producers/00000000-0000-0000-0000-000000000000/limits", `{"rate_per_minute":1,"burst":1,"daily_quota":null}`); status != http.StatusNotFound {
 		t.Fatalf("limits for unknown producer = %d", status)
 	}
 }
@@ -519,5 +520,30 @@ func TestUnknownUsernamesAreThrottledToo(t *testing.T) {
 	}
 	if status, _, _ := f.raw(t, http.MethodPost, "/v1/auth/login", `{"username":"other","password":"guess"}`, nil); status != http.StatusUnauthorized {
 		t.Fatalf("another name must still answer normally: %d", status)
+	}
+}
+
+func TestChannelRegistrationShowsWhyTelegramRefusedIt_AC2(t *testing.T) {
+	f := newRegistryFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"id":%d,"is_bot":true,"username":"notifier"}}`, time.Now().UnixNano())
+		case strings.HasSuffix(r.URL.Path, "/getChat"):
+			_, _ = fmt.Fprint(w, `{"ok":false,"description":"Bad Request: chat not found, token secret-bot-token"}`)
+		}
+	}))
+	s := signIn(t, f)
+	bot := f.createBot(t, "secret-bot-token")
+	status, body := s.do(t, http.MethodPost, "/v1/operator/destinations", fmt.Sprintf(`{"bot_id":%q,"chat_id":"-100999"}`, bot.ID))
+	if status != http.StatusUnprocessableEntity || !strings.Contains(body, "Telegram cannot find this chat") {
+		t.Fatalf("reason missing: %d %s", status, body)
+	}
+	if strings.Contains(body, "secret-bot-token") || strings.Contains(body, "Bad Request") {
+		t.Fatalf("Telegram's words or the token leaked: %s", body)
+	}
+	var count int
+	_ = f.pool.QueryRow(context.Background(), `SELECT count(*) FROM telegram_destinations`).Scan(&count)
+	if count != 0 {
+		t.Fatalf("a refused channel left %d records", count)
 	}
 }

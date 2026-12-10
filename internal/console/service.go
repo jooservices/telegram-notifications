@@ -29,11 +29,11 @@ func (e *LockedError) Error() string { return "account temporarily locked" }
 const (
 	// SessionTTL is the sliding lifetime of a session: every use extends it.
 	SessionTTL = 12 * time.Hour
-	// MaxFailures failures of one username inside LockSeconds lock that username; GlobalFailures inside the same
-	// window lock every sign-in, so changing the username cannot dodge the limit or burn unbounded CPU.
-	MaxFailures    = 5
-	GlobalFailures = 200
-	LockSeconds    = 60
+	// MaxFailures attempts for one username inside LockSeconds lock that username. There is deliberately no lock
+	// across usernames: it would let anyone who can reach the unauthenticated endpoint lock every operator out.
+	// Spreading attempts over many usernames is limited by the per-address ceiling at the ingress (see the runbook).
+	MaxFailures = 5
+	LockSeconds = 60
 )
 
 var usernamePattern = regexp.MustCompile(`^[a-z][a-z0-9_.-]{2,63}$`)
