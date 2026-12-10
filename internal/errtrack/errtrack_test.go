@@ -17,7 +17,6 @@ import (
 type recorder struct {
 	mu     sync.Mutex
 	events []*sentry.Event
-	block  chan struct{}
 }
 
 func (r *recorder) Configure(sentry.ClientOptions) {}
@@ -26,12 +25,7 @@ func (r *recorder) SendEvent(e *sentry.Event) {
 	r.events = append(r.events, e)
 	r.mu.Unlock()
 }
-func (r *recorder) Flush(time.Duration) bool {
-	if r.block != nil {
-		<-r.block
-	}
-	return true
-}
+func (r *recorder) Flush(time.Duration) bool              { return true }
 func (r *recorder) FlushWithContext(context.Context) bool { return true }
 func (r *recorder) Close()                                {}
 func (r *recorder) count() int {
@@ -264,12 +258,13 @@ func TestHandlerReportsOnlyUnexpectedFailures_AC1_AC5(t *testing.T) {
 }
 
 func TestSentryBeingDownNeverDelaysShutdownBeyondTheBound_AC4(t *testing.T) {
-	rec := &recorder{block: make(chan struct{})}
-	defer close(rec.block)
-	flushTimeoutBefore := flushTimeout
+	stuck := make(chan struct{})
+	defer close(stuck)
+	originalWait, originalTimeout := waitForEvents, flushTimeout
+	waitForEvents = func(time.Duration) { <-stuck }
 	flushTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { flushTimeout = flushTimeoutBefore; enabled = false })
-	flush, err := Init(Options{DSN: "https://public@sentry.example.test/1", Component: "api", SampleRate: 1, Transport: rec})
+	t.Cleanup(func() { waitForEvents, flushTimeout = originalWait, originalTimeout; enabled = false })
+	flush, err := Init(Options{DSN: "https://public@sentry.example.test/1", Component: "api", SampleRate: 1, Transport: &recorder{}})
 	if err != nil {
 		t.Fatal(err)
 	}

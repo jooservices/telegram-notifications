@@ -131,11 +131,15 @@ func Init(o Options) (func(), error) {
 	return flush, nil
 }
 
+// waitForEvents is a variable so a test can simulate a transport that never returns, which the library's own
+// timeout would otherwise hide.
+var waitForEvents = func(timeout time.Duration) { sentry.Flush(timeout) }
+
 // flush waits for pending events but never longer than flushTimeout, whatever the transport does.
 func flush() {
 	done := make(chan struct{})
 	go func() {
-		sentry.Flush(flushTimeout)
+		waitForEvents(flushTimeout)
 		close(done)
 	}()
 	select {
