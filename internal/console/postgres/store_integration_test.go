@@ -353,3 +353,48 @@ func TestFirstUserIsCreatedOnceUnderRepeatableRead(t *testing.T) {
 		t.Fatalf("created=%d rows=%d, want exactly one", created.Load(), rows)
 	}
 }
+
+func TestReserveFailsClosedAtEveryStep(t *testing.T) {
+	ctx := context.Background()
+	t.Run("the lock cannot be taken", func(t *testing.T) {
+		_, pool := isolated(t)
+		holder, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Release()
+		if _, err := holder.Exec(ctx, `SELECT pg_advisory_lock(1246642004,10)`); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _, _ = holder.Exec(ctx, `SELECT pg_advisory_unlock(1246642004,10)`) }()
+		settings := pool.Config()
+		settings.ConnConfig.RuntimeParams["lock_timeout"] = "100"
+		impatient, err := pgxpool.NewWithConfig(ctx, settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer impatient.Close()
+		if wait, err := New(impatient).Reserve(ctx, "admin"); err == nil || wait != 0 {
+			t.Fatalf("wait=%d err=%v: an attempt that cannot be counted must not proceed", wait, err)
+		}
+	})
+	steps := map[string]string{
+		"the throttle table is missing": `DROP TABLE console_login_failures`,
+		"old attempts cannot be removed": `INSERT INTO console_login_failures(username,at) VALUES('old', now()-interval '1 hour');
+			CREATE FUNCTION refuse() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$ LANGUAGE plpgsql;
+			CREATE TRIGGER no_delete BEFORE DELETE ON console_login_failures FOR EACH ROW EXECUTE FUNCTION refuse()`,
+		"the attempt cannot be stored": `CREATE FUNCTION refuse() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$ LANGUAGE plpgsql;
+			CREATE TRIGGER no_insert BEFORE INSERT ON console_login_failures FOR EACH ROW EXECUTE FUNCTION refuse()`,
+	}
+	for name, statement := range steps {
+		t.Run(name, func(t *testing.T) {
+			store, pool := isolated(t)
+			if _, err := pool.Exec(ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+			if wait, err := store.Reserve(ctx, "admin"); err == nil || wait != 0 {
+				t.Fatalf("wait=%d err=%v: a failed reservation must be an error", wait, err)
+			}
+		})
+	}
+}

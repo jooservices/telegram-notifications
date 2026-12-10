@@ -68,7 +68,7 @@ func TestDashboardFailuresOnEveryQuery(t *testing.T) {
 	for name, statements := range map[string][]string{
 		"attention destinations": {`DROP TABLE producer_rate_state CASCADE`, `ALTER TABLE telegram_destinations RENAME COLUMN label TO caption`},
 		"attention quota":        {`DROP TABLE producer_rate_state CASCADE`},
-		"hours scan":             {`ALTER TABLE notification_outbox RENAME COLUMN completed_at TO finished_at`},
+		"hours":                  {`ALTER TABLE notification_outbox RENAME COLUMN id TO ident`},
 	} {
 		pool := isolated(t)
 		for _, s := range statements {
