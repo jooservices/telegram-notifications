@@ -18,6 +18,9 @@ Environment variables:
 | `MAX_SEND_ATTEMPTS` | No | Maximum actual Telegram send attempts for repeated HTTP 429; defaults to 5, allowed range 1–20. |
 | `WORKER_POLL_SECONDS` | No, worker loop only | Seconds between one-shot worker exits and the next invocation; defaults to 1, allowed integer range 1–60. |
 | `INITIAL_ADMIN_USERNAME`, `INITIAL_ADMIN_PASSWORD` | No, only together | Creates the first console account on start when no user exists; with both set, the API needs a reachable database at start and exits with its error otherwise. The password needs at least 12 characters; both are ignored once a user exists. |
+| `TELEGRAM_NOTIFICATIONS_SENTRY_DSN` | Production: yes | Sentry DSN. Without it error reporting is off and nothing is sent. |
+| `SENTRY_ENVIRONMENT`, `SENTRY_SAMPLE_RATE` | No | Environment tag (default `production`) and the share of events sent, 0 to 1 (default 1). |
+| `REQUIRE_SENTRY` | Production: `true` | When `true`, the API, worker and retention command refuse to start without a usable DSN, so the production rule that Sentry is mandatory is enforced by the program. |
 | `TELEGRAM_API_URL` | No | Bot API base URL, default `https://api.telegram.org`; set only to point tests at a mock. |
 | `SMOKE_PORT` | For smoke override | Local HTTP port, default `18080`. |
 
