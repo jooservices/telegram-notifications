@@ -15,6 +15,7 @@ import (
 	"github.com/jooservices/telegram-notifications/internal/config"
 	"github.com/jooservices/telegram-notifications/internal/console"
 	consoledb "github.com/jooservices/telegram-notifications/internal/console/postgres"
+	"github.com/jooservices/telegram-notifications/internal/errtrack"
 	"github.com/jooservices/telegram-notifications/internal/health"
 	"github.com/jooservices/telegram-notifications/internal/producer"
 	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
@@ -35,7 +36,13 @@ func main() {
 	}
 }
 
-func run(ctx context.Context) error {
+func run(ctx context.Context) (err error) {
+	flush, err := errtrack.Start("api")
+	if err != nil {
+		return err
+	}
+	defer flush()
+	defer func() { errtrack.CaptureError(err, nil) }() // runs before flush: the error that ends the process is reported
 	settings, err := config.Load()
 	if err != nil {
 		return err
@@ -66,7 +73,7 @@ func run(ctx context.Context) error {
 		httpapi.WithConsole(accounts), httpapi.WithDashboard(summary.New(pool, settings.MaxPending)))
 	mux.Handle("/", webui.Handler())
 	server := &http.Server{
-		Handler:           mux,
+		Handler:           errtrack.Handler(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      20 * time.Second,

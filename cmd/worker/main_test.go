@@ -57,3 +57,12 @@ func TestRunPropagatesMTProtoConstructionFailure(t *testing.T) {
 		t.Fatalf("worker hid MTProto startup error: %v", err)
 	}
 }
+
+func TestRunRefusesToStartWithoutSentryWhenItIsRequired_AC3(t *testing.T) {
+	workerTestConfig(t, "postgres://test:test@127.0.0.1:5432/testdb?sslmode=disable")
+	t.Setenv("REQUIRE_SENTRY", "true")
+	t.Setenv("TELEGRAM_NOTIFICATIONS_SENTRY_DSN", "")
+	if err := run(context.Background()); err == nil || !strings.Contains(err.Error(), "REQUIRE_SENTRY") {
+		t.Fatalf("worker started without error reporting although it is required: %v", err)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/jooservices/telegram-notifications/internal/dispatch"
 	"github.com/jooservices/telegram-notifications/internal/dispatch/mtproto"
 	dispatchdb "github.com/jooservices/telegram-notifications/internal/dispatch/postgres"
+	"github.com/jooservices/telegram-notifications/internal/errtrack"
 	"github.com/jooservices/telegram-notifications/internal/registry"
 )
 
@@ -29,7 +30,13 @@ func main() {
 }
 
 // run attempts at most one due notification with shared bot and destination pacing.
-func run(ctx context.Context) error {
+func run(ctx context.Context) (err error) {
+	flush, err := errtrack.Start("worker")
+	if err != nil {
+		return err
+	}
+	defer flush()
+	defer func() { errtrack.CaptureError(err, nil) }() // runs before flush: the error that ends the run is reported
 	settings, err := config.Load()
 	if err != nil {
 		return err
