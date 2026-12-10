@@ -103,3 +103,30 @@ func TestAttentionListsDisabledChannelsAndHighQuota(t *testing.T) {
 		t.Fatalf("attention: %+v %v", d, err)
 	}
 }
+
+func TestQueueCountsTheSameWorkAsTheCapacityLimit(t *testing.T) {
+	ctx := context.Background()
+	pool := isolated(t)
+	var botID, destinationID, producerID string
+	if err := pool.QueryRow(ctx, `INSERT INTO telegram_bots(telegram_id,username,token_ciphertext,status) VALUES(1,'b','\x00','active') RETURNING id::text`).Scan(&botID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO telegram_destinations(bot_id,chat_id,chat_type,status) VALUES($1,'-1','channel','active') RETURNING id::text`, botID).Scan(&destinationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO notification_producers(name,status) VALUES('p','active') RETURNING id::text`).Scan(&producerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO notification_outbox(producer_id,destination_id,status,text,completed_at) VALUES
+		($1,$2,'accepted','hello',NULL),
+		($1,$2,'processing','hello',NULL),
+		($1,$2,'uncertain',NULL,NULL),
+		($1,$2,'uncertain',NULL,now()),
+		($1,$2,'delivered',NULL,now())`, producerID, destinationID); err != nil {
+		t.Fatal(err)
+	}
+	d, err := New(pool, 10).Dashboard(ctx)
+	if err != nil || d.Queue.Pending != 3 {
+		t.Fatalf("pending=%d err=%v, want accepted, processing and the uncertain send still awaiting a decision", d.Queue.Pending, err)
+	}
+}

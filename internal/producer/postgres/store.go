@@ -11,6 +11,9 @@ import (
 	"github.com/jooservices/telegram-notifications/internal/producer"
 )
 
+// PendingWhere selects the work that still counts against the queue capacity; the dashboard reads the same set.
+const PendingWhere = `(status IN ('accepted','processing') OR (status='uncertain' AND completed_at IS NULL))`
+
 type Store struct{ pool *pgxpool.Pool }
 
 var _ producer.Store = (*Store)(nil)
@@ -194,8 +197,7 @@ func (s *Store) Submit(ctx context.Context, request producer.Submission) (produc
 		return producer.Receipt{}, err
 	}
 	var pending int
-	if err = tx.QueryRow(ctx, `SELECT count(*) FROM notification_outbox
-		WHERE status IN ('accepted','processing') OR (status='uncertain' AND completed_at IS NULL)`).Scan(&pending); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM notification_outbox WHERE `+PendingWhere).Scan(&pending); err != nil {
 		return producer.Receipt{}, err
 	}
 	if pending >= request.Capacity {

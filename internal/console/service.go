@@ -56,9 +56,10 @@ type Store interface {
 	HasUsers(ctx context.Context) (bool, error)
 	// CreateFirstUser inserts the account only while the table is empty, serialised across replicas.
 	CreateFirstUser(ctx context.Context, username, passwordHash string) (created bool, err error)
-	// Throttle returns the whole seconds a sign-in for username must wait, or zero.
-	Throttle(ctx context.Context, username string) (int, error)
-	RecordFailure(ctx context.Context, username string) error
+	// Reserve counts one attempt for username before its password is checked, atomically with the throttle test, and
+	// returns the whole seconds the attempt must wait instead (nothing is counted then). A correct password clears the
+	// username's attempts; a wrong one simply leaves the reservation as the failure it is.
+	Reserve(ctx context.Context, username string) (int, error)
 	ClearFailures(ctx context.Context, username string) error
 	// CreateSession stores the session only while the user's password hash is still passwordHash, else ErrNotFound.
 	CreateSession(ctx context.Context, userID, passwordHash string, tokenHash [32]byte, ttl time.Duration) error
@@ -87,7 +88,7 @@ func hashToken(token string) [32]byte { return sha256.Sum256([]byte(token)) }
 // Login checks the password and starts a session. The same error is returned for an unknown user and a wrong password.
 func (s *Service) Login(ctx context.Context, username, password string) (string, User, error) {
 	username = normalizeUsername(username)
-	wait, err := s.store.Throttle(ctx, username)
+	wait, err := s.store.Reserve(ctx, username)
 	if err != nil {
 		return "", User{}, err
 	}
@@ -97,13 +98,13 @@ func (s *Service) Login(ctx context.Context, username, password string) (string,
 	account, err := s.store.AccountByName(ctx, username)
 	if errors.Is(err, ErrNotFound) {
 		verifyPassword(s.dummyHash, password) // keep timing similar to a real check
-		return "", User{}, s.failed(ctx, username)
+		return "", User{}, ErrInvalidCredentials
 	}
 	if err != nil {
 		return "", User{}, err
 	}
 	if !verifyPassword(account.PasswordHash, password) {
-		return "", User{}, s.failed(ctx, username)
+		return "", User{}, ErrInvalidCredentials
 	}
 	if err := s.store.ClearFailures(ctx, username); err != nil {
 		return "", User{}, err
@@ -120,14 +121,6 @@ func (s *Service) Login(ctx context.Context, username, password string) (string,
 		return "", User{}, err
 	}
 	return token, account.User, nil
-}
-
-// failed counts one failure for username and returns the error every bad sign-in gets.
-func (s *Service) failed(ctx context.Context, username string) error {
-	if err := s.store.RecordFailure(ctx, username); err != nil {
-		return err
-	}
-	return ErrInvalidCredentials
 }
 
 // normalizeUsername lower-cases, drops what PostgreSQL text cannot hold (invalid UTF-8, NUL) and cuts at 64

@@ -35,7 +35,7 @@ func (s *Store) HasUsers(ctx context.Context) (bool, error) {
 
 // CreateFirstUser takes an advisory lock, so two replicas starting together with different usernames cannot both pass the empty check.
 func (s *Store) CreateFirstUser(ctx context.Context, username, passwordHash string) (bool, error) {
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return false, err
 	}
@@ -50,24 +50,39 @@ func (s *Store) CreateFirstUser(ctx context.Context, username, passwordHash stri
 	return created.RowsAffected() == 1, tx.Commit(ctx)
 }
 
-// Throttle returns how long a sign-in must wait: until the MaxFailures-th most recent failure of this username,
-// or the GlobalFailures-th most recent failure of any username, leaves the LockSeconds window.
-func (s *Store) Throttle(ctx context.Context, username string) (int, error) {
+// Reserve counts an attempt and tests the throttle in one critical section: the advisory lock serialises every
+// reservation, so simultaneous attempts cannot all pass the check before any of them is counted. The wait is
+// until the MaxFailures-th most recent attempt of this username, or the GlobalFailures-th of any username, leaves the
+// LockSeconds window. The transaction is read committed whatever the session default is, so each statement sees what
+// the previous holder of the lock committed.
+func (s *Store) Reserve(ctx context.Context, username string) (int, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1246642004,10)`); err != nil {
+		return 0, err
+	}
 	var wait int
-	err := s.pool.QueryRow(ctx, `SELECT greatest(
+	if err = tx.QueryRow(ctx, `SELECT greatest(
 		coalesce((SELECT ceil(extract(epoch FROM at+make_interval(secs => $3)-now()))::int FROM console_login_failures
 			WHERE username=$1 AND at > now()-make_interval(secs => $3) ORDER BY at DESC OFFSET $2-1 LIMIT 1),0),
 		coalesce((SELECT ceil(extract(epoch FROM at+make_interval(secs => $3)-now()))::int FROM console_login_failures
 			WHERE at > now()-make_interval(secs => $3) ORDER BY at DESC OFFSET $4-1 LIMIT 1),0))`,
-		username, console.MaxFailures, console.LockSeconds, console.GlobalFailures).Scan(&wait)
-	return wait, err
-}
-
-// RecordFailure stores one failure and drops records too old to matter.
-func (s *Store) RecordFailure(ctx context.Context, username string) error {
-	_, err := s.pool.Exec(ctx, `WITH old AS (DELETE FROM console_login_failures WHERE at < now()-interval '10 minutes')
-		INSERT INTO console_login_failures(username) VALUES($1)`, username)
-	return err
+		username, console.MaxFailures, console.LockSeconds, console.GlobalFailures).Scan(&wait); err != nil {
+		return 0, err
+	}
+	if wait > 0 {
+		return wait, tx.Commit(ctx)
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM console_login_failures WHERE at < now()-interval '10 minutes'`); err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO console_login_failures(username) VALUES($1)`, username); err != nil {
+		return 0, err
+	}
+	return 0, tx.Commit(ctx)
 }
 
 func (s *Store) ClearFailures(ctx context.Context, username string) error {

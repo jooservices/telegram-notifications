@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	producerdb "github.com/jooservices/telegram-notifications/internal/producer/postgres"
 )
 
 type Counts struct {
@@ -81,7 +82,7 @@ func (s *Store) Dashboard(ctx context.Context) (Dashboard, error) {
 	if d.Destinations, err = s.counts(ctx, "telegram_destinations"); err != nil {
 		return Dashboard{}, err
 	}
-	if err = s.pool.QueryRow(ctx, `SELECT count(*) FROM notification_outbox WHERE status IN ('accepted','processing')`).Scan(&d.Queue.Pending); err != nil {
+	if err = s.pool.QueryRow(ctx, `SELECT count(*) FROM notification_outbox WHERE `+producerdb.PendingWhere).Scan(&d.Queue.Pending); err != nil {
 		return Dashboard{}, err
 	}
 	if err = s.hours(ctx, &d); err != nil {
