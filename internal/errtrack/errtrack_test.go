@@ -3,6 +3,7 @@ package errtrack
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"runtime/debug"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/getsentry/sentry-go"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type recorder struct {
@@ -295,5 +297,61 @@ func TestWriteHeaderIsRecordedOnce(t *testing.T) {
 	w.WriteHeader(500)
 	if w.status != 201 {
 		t.Fatalf("status = %d, the first one wins", w.status)
+	}
+}
+
+func serialized(e *sentry.Event) string {
+	var out strings.Builder
+	out.WriteString(e.Message)
+	for _, ex := range e.Exception {
+		out.WriteString(ex.Type + " " + ex.Value + " ")
+	}
+	for k, v := range e.Tags {
+		out.WriteString(k + "=" + v + " ")
+	}
+	return out.String()
+}
+
+func TestNotificationTextCannotReachSentryThroughAPanicOrADatabaseError_AC2(t *testing.T) {
+	rec := start(t, "api")
+	const sentinel = "the owner's private message 8841"
+	CapturePanic(sentinel, nil)
+	CapturePanic(struct{ Text string }{sentinel}, nil)
+	CaptureError(fmt.Errorf("storing: %w", &pgconn.PgError{Code: "23514", ConstraintName: "notification_outbox_text_check", TableName: "notification_outbox", Detail: "Failing row contains (" + sentinel + ")", Message: "check constraint"}), nil)
+	if rec.count() != 3 {
+		t.Fatalf("events = %d", rec.count())
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	for _, e := range rec.events {
+		if strings.Contains(serialized(e), "8841") || strings.Contains(serialized(e), "private") {
+			t.Fatalf("notification text reached an event: %s", serialized(e))
+		}
+	}
+	if got := serialized(rec.events[2]); !strings.Contains(got, "postgres error 23514") || !strings.Contains(got, "notification_outbox_text_check") {
+		t.Fatalf("the database error lost its code or constraint: %s", got)
+	}
+	if got := serialized(rec.events[0]); !strings.Contains(got, "type string") {
+		t.Fatalf("a panic value is reported by its type: %s", got)
+	}
+}
+
+func TestRecoverReportsFlushesAndPanicsAgain(t *testing.T) {
+	rec := start(t, "retention")
+	func() {
+		defer func() {
+			if recover() != "boom" {
+				t.Fatal("the original panic value must come out again")
+			}
+		}()
+		defer Recover()
+		panic("boom")
+	}()
+	if rec.count() != 1 {
+		t.Fatalf("events = %d", rec.count())
+	}
+	Recover() // no panic in flight: nothing happens
+	if rec.count() != 1 {
+		t.Fatal("Recover reported without a panic")
 	}
 }

@@ -28,6 +28,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer flush()
+	defer errtrack.Recover() // a panic is reported, flushed and raised again
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		return errors.New("DATABASE_URL is required")

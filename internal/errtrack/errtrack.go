@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/getsentry/sentry-go"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Options configures error tracking.
@@ -154,9 +155,15 @@ func flush() {
 func Enabled() bool { return enabled }
 
 // CaptureError reports an unexpected error with low-cardinality tags (never values taken from a request).
+// A PostgreSQL error is reduced to its code and constraint: its detail can quote the row that failed, and a row
+// of the outbox holds notification text.
 func CaptureError(err error, tags map[string]string) {
 	if !enabled || err == nil {
 		return
+	}
+	var database *pgconn.PgError
+	if errors.As(err, &database) {
+		err = fmt.Errorf("postgres error %s constraint=%q table=%q", database.Code, database.ConstraintName, database.TableName)
 	}
 	sentry.WithScope(func(scope *sentry.Scope) {
 		for k, v := range tags {
@@ -180,16 +187,29 @@ func CaptureMessage(message string, fingerprint []string, tags map[string]string
 	})
 }
 
-// CapturePanic reports a recovered panic value.
+// CapturePanic reports a recovered panic. An error value (a runtime error, a wrapped error) is reported as it is;
+// any other value is reported by its type only, because a panic with a string or a struct can carry whatever the
+// program was handling, including notification text, and no pattern can tell that apart from a harmless message.
+// The stack trace attached to the event still shows where it happened.
 func CapturePanic(recovered any, tags map[string]string) {
 	if !enabled || recovered == nil {
 		return
 	}
 	err, ok := recovered.(error)
 	if !ok {
-		err = fmt.Errorf("panic: %v", recovered)
+		err = fmt.Errorf("panic with a value of type %T", recovered)
 	}
 	CaptureError(err, tags)
+}
+
+// Recover is for `defer errtrack.Recover()` at the top of a command: it reports the panic, waits for the event to be
+// sent and panics again, so the program still stops loudly and the supervisor still sees the failure.
+func Recover() {
+	if recovered := recover(); recovered != nil {
+		CapturePanic(recovered, nil)
+		flush()
+		panic(recovered)
+	}
 }
 
 // statusWriter remembers the status code, and whether anything was written, so the middleware can tell an unexpected

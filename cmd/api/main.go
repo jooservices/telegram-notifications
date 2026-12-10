@@ -43,6 +43,7 @@ func run(ctx context.Context) (err error) {
 	}
 	defer flush()
 	defer func() { errtrack.CaptureError(err, nil) }() // runs before flush: the error that ends the process is reported
+	defer errtrack.Recover()                           // runs first: a panic is reported, flushed and raised again
 	settings, err := config.Load()
 	if err != nil {
 		return err
