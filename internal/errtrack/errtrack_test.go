@@ -146,6 +146,10 @@ func TestStartAppliesTheProductionRule(t *testing.T) {
 	flush()
 }
 
+func TestNothingStartedMeansNothingToFlush(t *testing.T) {
+	noFlush()
+}
+
 func TestDisabledWithoutDSNIsANoOp(t *testing.T) {
 	flush, err := Init(Options{})
 	if err != nil || Enabled() {
@@ -273,6 +277,20 @@ func TestSentryBeingDownNeverDelaysShutdownBeyondTheBound_AC4(t *testing.T) {
 	flush()
 	if took := time.Since(began); took > time.Second {
 		t.Fatalf("flush blocked for %s although the transport never returns", took)
+	}
+}
+
+func TestFlushReturnsAsSoonAsTheTransportIsDone(t *testing.T) {
+	rec := &recorder{}
+	flush, err := Init(Options{DSN: "https://public@sentry.example.test/1", Component: "api", SampleRate: 1, Transport: rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { enabled = false })
+	began := time.Now()
+	flush()
+	if time.Since(began) > time.Second {
+		t.Fatal("flush waited although nothing was pending")
 	}
 }
 

@@ -79,6 +79,9 @@ func release() string {
 	return "dev"
 }
 
+// noFlush is what a command gets when nothing was started, so shutdown code can always call it.
+var noFlush = func() {}
+
 var (
 	enabled      bool
 	flushTimeout = 2 * time.Second
@@ -90,12 +93,12 @@ var (
 func Start(component string) (func(), error) {
 	options, err := FromEnv(component)
 	if err != nil {
-		return func() {}, err
+		return noFlush, err
 	}
 	flush, err := Init(options)
 	if err != nil {
 		if options.Require {
-			return func() {}, err
+			return noFlush, err
 		}
 		log.Print(err)
 	}
@@ -107,9 +110,9 @@ func Init(o Options) (func(), error) {
 	enabled = false
 	if o.DSN == "" {
 		if o.Require {
-			return func() {}, errors.New("REQUIRE_SENTRY is true but TELEGRAM_NOTIFICATIONS_SENTRY_DSN is not set")
+			return noFlush, errors.New("REQUIRE_SENTRY is true but TELEGRAM_NOTIFICATIONS_SENTRY_DSN is not set")
 		}
-		return func() {}, nil
+		return noFlush, nil
 	}
 	err := sentry.Init(sentry.ClientOptions{
 		Dsn:              o.DSN,
@@ -121,7 +124,7 @@ func Init(o Options) (func(), error) {
 		BeforeSend:       func(event *sentry.Event, _ *sentry.EventHint) *sentry.Event { return Scrub(event) },
 	})
 	if err != nil {
-		return func() {}, fmt.Errorf("error tracking is off: invalid Sentry DSN: %w", err)
+		return noFlush, fmt.Errorf("error tracking is off: invalid Sentry DSN: %w", err)
 	}
 	sentry.ConfigureScope(func(scope *sentry.Scope) { scope.SetTag("component", o.Component) })
 	enabled = true
@@ -137,7 +140,9 @@ func flush() {
 	}()
 	select {
 	case <-done:
+		return
 	case <-time.After(flushTimeout):
+		return
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"testing"
@@ -48,7 +50,13 @@ func TestStartupCreatesTheFirstAccountOnlyOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("DATABASE_URL", parsed.String())
-	t.Setenv("HTTP_ADDR", "127.0.0.1:0")
+	reserved, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := reserved.Addr().String()
+	_ = reserved.Close()
+	t.Setenv("HTTP_ADDR", address)
 	t.Setenv("OPERATOR_API_KEY", "test-only-operator-key-with-32-characters")
 	t.Setenv("REGISTRY_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
 	t.Setenv("INITIAL_ADMIN_USERNAME", "admin")
@@ -78,7 +86,7 @@ func TestStartupCreatesTheFirstAccountOnlyOnce(t *testing.T) {
 		t.Fatalf("first startup: %v", err)
 	}
 	stop = start()
-	time.Sleep(500 * time.Millisecond)
+	waitUntilLive(t, address)
 	if err := stop(); err != nil {
 		t.Fatalf("second startup: %v", err)
 	}
@@ -96,4 +104,20 @@ func TestStartupCreatesTheFirstAccountOnlyOnce(t *testing.T) {
 	if err := run(ctx); err == nil {
 		t.Fatal("a weak initial password was accepted")
 	}
+}
+
+// waitUntilLive returns once the API answers, so the test stops a process that has really finished starting.
+func waitUntilLive(t *testing.T, address string) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if response, err := http.Get("http://" + address + "/health/live"); err == nil {
+			_ = response.Body.Close()
+			if response.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("the API did not become live")
 }
