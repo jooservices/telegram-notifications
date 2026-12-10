@@ -317,8 +317,10 @@ func TestNotificationTextCannotReachSentryThroughAPanicOrADatabaseError_AC2(t *t
 	const sentinel = "the owner's private message 8841"
 	CapturePanic(sentinel, nil)
 	CapturePanic(struct{ Text string }{sentinel}, nil)
+	CapturePanic(errors.New("wrapped: "+sentinel), nil)
+	CapturePanic(fmt.Errorf("sending %q failed", sentinel), nil)
 	CaptureError(fmt.Errorf("storing: %w", &pgconn.PgError{Code: "23514", ConstraintName: "notification_outbox_text_check", TableName: "notification_outbox", Detail: "Failing row contains (" + sentinel + ")", Message: "check constraint"}), nil)
-	if rec.count() != 3 {
+	if rec.count() != 5 {
 		t.Fatalf("events = %d", rec.count())
 	}
 	rec.mu.Lock()
@@ -328,11 +330,46 @@ func TestNotificationTextCannotReachSentryThroughAPanicOrADatabaseError_AC2(t *t
 			t.Fatalf("notification text reached an event: %s", serialized(e))
 		}
 	}
-	if got := serialized(rec.events[2]); !strings.Contains(got, "postgres error 23514") || !strings.Contains(got, "notification_outbox_text_check") {
+	if got := serialized(rec.events[4]); !strings.Contains(got, "postgres error 23514") || !strings.Contains(got, "notification_outbox_text_check") {
 		t.Fatalf("the database error lost its code or constraint: %s", got)
 	}
 	if got := serialized(rec.events[0]); !strings.Contains(got, "type string") {
 		t.Fatalf("a panic value is reported by its type: %s", got)
+	}
+}
+
+func TestARuntimeErrorPanicKeepsItsMessage(t *testing.T) {
+	rec := start(t, "api")
+	var empty []int
+	func() {
+		defer func() { CapturePanic(recover(), nil) }()
+		_ = empty[3]
+	}()
+	if got := serialized(rec.last()); !strings.Contains(got, "index out of range") {
+		t.Fatalf("a runtime error is composed by the runtime and is reported as it is: %s", got)
+	}
+}
+
+func TestAPanicGetsOneFlushWindowNotTwo(t *testing.T) {
+	stuck := make(chan struct{})
+	defer close(stuck)
+	originalWait, originalTimeout := waitForEvents, flushTimeout
+	waitForEvents = func(time.Duration) { <-stuck }
+	flushTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { waitForEvents, flushTimeout = originalWait, originalTimeout; enabled = false })
+	flushAtExit, err := Init(Options{DSN: "https://public@sentry.example.test/1", Component: "api", SampleRate: 1, Transport: &recorder{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	func() {
+		defer func() { _ = recover() }()
+		defer flushAtExit() // the command's own deferred flush, run while the panic unwinds
+		defer Recover()
+		panic("boom")
+	}()
+	if took := time.Since(began); took > 250*time.Millisecond {
+		t.Fatalf("a panic waited %s: two flush windows of 150ms ran one after the other", took)
 	}
 }
 

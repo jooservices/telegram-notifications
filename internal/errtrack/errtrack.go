@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/getsentry/sentry-go"
@@ -109,6 +111,7 @@ func Start(component string) (func(), error) {
 // Init starts error tracking with explicit options.
 func Init(o Options) (func(), error) {
 	enabled = false
+	flushed = sync.Once{}
 	if o.DSN == "" {
 		if o.Require {
 			return noFlush, errors.New("REQUIRE_SENTRY is true but TELEGRAM_NOTIFICATIONS_SENTRY_DSN is not set")
@@ -136,8 +139,14 @@ func Init(o Options) (func(), error) {
 // timeout would otherwise hide.
 var waitForEvents = func(timeout time.Duration) { sentry.Flush(timeout) }
 
+// flushed makes the flush happen once per Init: a panic is flushed by Recover and again by the command's own deferred
+// flush while it unwinds, and two bounded waits in a row would double the delay a stuck transport can cause.
+var flushed sync.Once
+
 // flush waits for pending events but never longer than flushTimeout, whatever the transport does.
-func flush() {
+func flush() { flushed.Do(waitBounded) }
+
+func waitBounded() {
 	done := make(chan struct{})
 	go func() {
 		waitForEvents(flushTimeout)
@@ -187,17 +196,19 @@ func CaptureMessage(message string, fingerprint []string, tags map[string]string
 	})
 }
 
-// CapturePanic reports a recovered panic. An error value (a runtime error, a wrapped error) is reported as it is;
-// any other value is reported by its type only, because a panic with a string or a struct can carry whatever the
-// program was handling, including notification text, and no pattern can tell that apart from a harmless message.
-// The stack trace attached to the event still shows where it happened.
+// CapturePanic reports a recovered panic. Only a runtime error (an index out of range, a nil dereference), whose text
+// the Go runtime composes from numbers and type names, is reported as it is. Every other panic value is reported by
+// its type only, an error included, because the program can build such a value from whatever it was handling,
+// including notification text, and no pattern can tell that apart from a harmless message. The stack trace attached
+// to the event still shows where it happened.
 func CapturePanic(recovered any, tags map[string]string) {
 	if !enabled || recovered == nil {
 		return
 	}
-	err, ok := recovered.(error)
+	err, ok := recovered.(runtime.Error)
 	if !ok {
-		err = fmt.Errorf("panic with a value of type %T", recovered)
+		CaptureError(fmt.Errorf("panic with a value of type %T", recovered), tags)
+		return
 	}
 	CaptureError(err, tags)
 }
