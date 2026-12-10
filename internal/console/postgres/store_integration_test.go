@@ -273,3 +273,27 @@ func TestFirstUserRefusesAMalformedUsernameOnAnEmptyTable(t *testing.T) {
 		t.Fatal("database accepted a malformed username")
 	}
 }
+
+func TestFirstUserGivesUpWhenTheBootstrapLockIsHeldTooLong(t *testing.T) {
+	_, pool := isolated(t)
+	ctx := context.Background()
+	holder, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Release()
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_lock(1246642004,9)`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = holder.Exec(ctx, `SELECT pg_advisory_unlock(1246642004,9)`) }()
+	settings := pool.Config()
+	settings.ConnConfig.RuntimeParams["lock_timeout"] = "100"
+	impatient, err := pgxpool.NewWithConfig(ctx, settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer impatient.Close()
+	if created, err := New(impatient).CreateFirstUser(ctx, "admin", "hash"); err == nil || created {
+		t.Fatalf("created=%v err=%v: the lock wait must fail, not insert", created, err)
+	}
+}
