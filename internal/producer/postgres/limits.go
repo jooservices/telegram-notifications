@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jooservices/telegram-notifications/internal/producer"
@@ -110,19 +111,22 @@ func consumeAllowance(ctx context.Context, tx pgx.Tx, producerID string) error {
 		return err
 	}
 	var state producer.BucketState
-	if err = tx.QueryRow(ctx, `SELECT tokens,extract(epoch FROM clock_timestamp()-refilled_at)::float8,
-		CASE WHEN usage_day=(clock_timestamp() AT TIME ZONE 'utc')::date THEN usage_count ELSE 0 END,
-		extract(epoch FROM date_trunc('day',clock_timestamp() AT TIME ZONE 'utc')+interval '1 day'-(clock_timestamp() AT TIME ZONE 'utc'))::float8
-		FROM producer_rate_state WHERE producer_id=$1 FOR UPDATE`, producerID).
-		Scan(&state.Tokens, &state.ElapsedSeconds, &state.UsedToday, &state.SecondsToMidnight); err != nil {
+	var today time.Time
+	if err = tx.QueryRow(ctx, `WITH d AS (SELECT (clock_timestamp() AT TIME ZONE 'utc')::date AS today)
+		SELECT tokens,extract(epoch FROM clock_timestamp()-refilled_at)::float8,
+		CASE WHEN usage_day=d.today THEN usage_count ELSE 0 END,
+		extract(epoch FROM d.today+1-(clock_timestamp() AT TIME ZONE 'utc'))::float8,d.today
+		FROM producer_rate_state,d WHERE producer_id=$1 FOR UPDATE`, producerID).
+		Scan(&state.Tokens, &state.ElapsedSeconds, &state.UsedToday, &state.SecondsToMidnight, &today); err != nil {
 		return err
 	}
 	next, retry := producer.Admit(limits, state)
 	if retry > 0 {
 		return &producer.RateLimited{RetryAfterSeconds: retry}
 	}
-	_, err = tx.Exec(ctx, `UPDATE producer_rate_state SET tokens=$2,refilled_at=clock_timestamp(),usage_day=(clock_timestamp() AT TIME ZONE 'utc')::date,usage_count=$3
-		WHERE producer_id=$1`, producerID, next.Tokens, next.UsedToday)
+	// The day is the one the count above was judged against, never a fresh clock read: a midnight between the two statements must not pair the new day with yesterday's count.
+	_, err = tx.Exec(ctx, `UPDATE producer_rate_state SET tokens=$2,refilled_at=clock_timestamp(),usage_day=$4,usage_count=$3
+		WHERE producer_id=$1`, producerID, next.Tokens, next.UsedToday, today)
 	return err
 }
 

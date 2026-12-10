@@ -199,8 +199,10 @@ describe("dialogs", () => {
   it("FormDrawer works without a description and blocks closing while busy", async () => {
     let finish: () => void = () => undefined;
     const close = vi.fn();
-    wrap(<FormDrawer open title="Busy" submitLabel="Save" onSubmit={() => new Promise<void>((r) => { finish = r; })} onClose={close}>x</FormDrawer>);
+    wrap(<FormDrawer open title="Busy" submitLabel="Save" onSubmit={() => new Promise<void>((r) => { finish = r; })} onClose={close}><input aria-label="field" /><button type="button">child action</button></FormDrawer>);
     await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByLabelText("field")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "child action" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Working…" })).toBeDisabled();
     await userEvent.keyboard("{Escape}");
     expect(close).not.toHaveBeenCalled();

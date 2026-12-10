@@ -48,6 +48,21 @@ describe("request", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
+  it("tells a wrong current password from an expired session when the password is changed", async () => {
+    let message = "invalid username or password";
+    mockApi({ "POST /v1/auth/password": () => ({ status: 401, body: { error: message } }), "POST /v1/auth/login": { status: 401, body: { error: "sign-in required" } } });
+    const listener = vi.fn();
+    window.addEventListener(sessionExpired, listener);
+    await post("/v1/auth/password", {}).catch(() => undefined);
+    expect(listener).not.toHaveBeenCalled();
+    message = "sign-in required";
+    await post("/v1/auth/password", {}).catch(() => undefined);
+    expect(listener).toHaveBeenCalledTimes(1);
+    await post("/v1/auth/login", {}).catch(() => undefined);
+    window.removeEventListener(sessionExpired, listener);
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
   it("describes unknown errors", () => {
     expect(messageOf(new Error("boom"))).toBe("boom");
     expect(messageOf("x")).toBe("Something went wrong");

@@ -23,7 +23,9 @@ import ListAltIcon from "@mui/icons-material/ListAlt";
 import PersonIcon from "@mui/icons-material/Person";
 import LogoutIcon from "@mui/icons-material/Logout";
 import MenuIcon from "@mui/icons-material/Menu";
+import { messageOf } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
+import { useNotify } from "./Notify";
 
 const width = 232;
 
@@ -41,6 +43,7 @@ export const navItems: Item[] = [
 // The signed-in shell: side navigation plus the page content. Anonymous visitors go to the login page.
 export function AppLayout() {
   const { user, logout } = useAuth();
+  const notify = useNotify();
   const navigate = useNavigate();
   const theme = useTheme();
   const wide = useMediaQuery(theme.breakpoints.up("md"));
@@ -59,7 +62,14 @@ export function AppLayout() {
       <List sx={{ flex: 1 }}>{navItems.map(link)}</List>
       <Divider sx={{ my: 1 }} />
       {link({ to: "/profile", label: user.username, icon: <PersonIcon /> })}
-      <ListItemButton sx={{ borderRadius: 2, mx: 1 }} onClick={async () => { await logout(); navigate("/login"); }}>
+      <ListItemButton sx={{ borderRadius: 2, mx: 1 }} onClick={async () => {
+        try {
+          await logout();
+          navigate("/login");
+        } catch (e) {
+          notify(`Signing out failed: ${messageOf(e)}. You are still signed in.`, "error");
+        }
+      }}>
         <ListItemIcon sx={{ color: "inherit", minWidth: 36 }}><LogoutIcon /></ListItemIcon>
         <ListItemText primary="Sign out" />
       </ListItemButton>

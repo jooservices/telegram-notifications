@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jooservices/telegram-notifications/internal/console"
 )
@@ -28,21 +27,27 @@ func (s *Store) AccountByName(ctx context.Context, username string) (console.Acc
 	return account, err
 }
 
-func (s *Store) CountUsers(ctx context.Context) (int, error) {
-	var count int
-	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM console_users`).Scan(&count)
-	return count, err
+func (s *Store) HasUsers(ctx context.Context) (bool, error) {
+	var has bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM console_users)`).Scan(&has)
+	return has, err
 }
 
-func (s *Store) CreateUser(ctx context.Context, username, passwordHash string) (console.User, error) {
-	var user console.User
-	err := s.pool.QueryRow(ctx, `INSERT INTO console_users(username,password_hash) VALUES($1,$2) RETURNING id::text,username`,
-		username, passwordHash).Scan(&user.ID, &user.Username)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		return console.User{}, console.ErrDuplicate
+// CreateFirstUser takes an advisory lock, so two replicas starting together with different usernames cannot both pass the empty check.
+func (s *Store) CreateFirstUser(ctx context.Context, username, passwordHash string) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
 	}
-	return user, err
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1246642004,9)`); err != nil {
+		return false, err
+	}
+	created, err := tx.Exec(ctx, `INSERT INTO console_users(username,password_hash) SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM console_users)`, username, passwordHash)
+	if err != nil {
+		return false, err
+	}
+	return created.RowsAffected() == 1, tx.Commit(ctx)
 }
 
 // Throttle returns how long a sign-in must wait: until the MaxFailures-th most recent failure of this username,
@@ -103,14 +108,18 @@ func (s *Store) DeleteSession(ctx context.Context, tokenHash [32]byte) error {
 	return err
 }
 
-func (s *Store) SetPassword(ctx context.Context, userID, passwordHash string, keep [32]byte) error {
+func (s *Store) SetPassword(ctx context.Context, userID, oldHash, newHash string, keep [32]byte) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err = tx.Exec(ctx, `UPDATE console_users SET password_hash=$2,updated_at=now() WHERE id=$1`, userID, passwordHash); err != nil {
+	changed, err := tx.Exec(ctx, `UPDATE console_users SET password_hash=$3,updated_at=now() WHERE id=$1 AND password_hash=$2`, userID, oldHash, newHash)
+	if err != nil {
 		return err
+	}
+	if changed.RowsAffected() == 0 {
+		return console.ErrNotFound
 	}
 	if _, err = tx.Exec(ctx, `DELETE FROM console_sessions WHERE user_id=$1 AND token_hash<>$2`, userID, keep[:]); err != nil {
 		return err

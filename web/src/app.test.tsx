@@ -75,6 +75,15 @@ describe("authentication", () => {
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
   });
 
+  it("keeps the person signed in and says so when sign-out fails for another reason", async () => {
+    desktop();
+    mockApi({ ...admin, ...home, "POST /v1/auth/logout": { status: 500, body: { error: "revocation failed" } } });
+    renderRoute("/");
+    await userEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    expect(await screen.findByText(/Signing out failed: revocation failed. You are still signed in./)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
+  });
+
   it("returns to the login page when the session expires while working", async () => {
     mockApi({ ...admin, ...home });
     renderRoute("/");

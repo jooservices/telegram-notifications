@@ -47,20 +47,27 @@ const environment = {
   OPERATOR_API_KEY: operatorKey,
   REGISTRY_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
   TELEGRAM_API_URL: "http://127.0.0.1:18481",
+  MAX_PENDING_NOTIFICATIONS: "10000",
   INITIAL_ADMIN_USERNAME: "admin",
   INITIAL_ADMIN_PASSWORD: adminPassword,
 };
-execFileSync(join(root, "bin/telegram-notifications-migrate"), { env: environment, stdio: "inherit" });
-writeFileSync(join(root, "web/e2e/.state.json"), JSON.stringify({ adminPassword }));
-const api = spawn(join(root, "bin/telegram-notifications-api"), { env: environment, stdio: "inherit" });
-
-const cleanup = () => {
-  api.kill("SIGTERM");
+let api;
+const cleanup = (code = 0) => {
+  api?.kill("SIGTERM");
   telegram.close();
   try { execFileSync("psql", [base, "-c", `DROP SCHEMA ${schema} CASCADE`], { stdio: "ignore" }); } catch { /* the schema is disposable */ }
   rmSync(join(root, "web/e2e/.state.json"), { force: true });
-  process.exit(0);
+  process.exit(code);
 };
-process.on("SIGTERM", cleanup);
-process.on("SIGINT", cleanup);
-api.on("exit", cleanup);
+process.on("SIGTERM", () => cleanup());
+process.on("SIGINT", () => cleanup());
+
+try {
+  execFileSync(join(root, "bin/telegram-notifications-migrate"), { env: environment, stdio: "inherit" });
+} catch {
+  console.error("the e2e migration failed");
+  cleanup(1);
+}
+writeFileSync(join(root, "web/e2e/.state.json"), JSON.stringify({ adminPassword }), { mode: 0o600 });
+api = spawn(join(root, "bin/telegram-notifications-api"), { env: environment, stdio: "inherit" });
+api.on("exit", () => cleanup());

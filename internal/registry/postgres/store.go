@@ -32,6 +32,8 @@ func (s *Store) Ping(ctx context.Context) error {
 		AND to_regclass('notification_rate_limits') IS NOT NULL
 		AND to_regclass('producer_keys') IS NOT NULL
 		AND to_regclass('producer_limit_defaults') IS NOT NULL
+		AND to_regclass('producer_limits') IS NOT NULL
+		AND to_regclass('producer_rate_state') IS NOT NULL
 		AND to_regclass('console_users') IS NOT NULL
 		AND to_regclass('console_sessions') IS NOT NULL
 		AND to_regclass('console_login_failures') IS NOT NULL`).Scan(&ready); err != nil {

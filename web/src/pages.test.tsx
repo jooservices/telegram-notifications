@@ -439,6 +439,22 @@ describe("producers and keys", () => {
     expect(within(rowOf("bbbbbbbb")).queryByRole("button", { name: "Revoke" })).toBeNull();
   });
 
+  it("shows no keys of the previous producer when another one is selected", async () => {
+    let release: (v: unknown) => void = () => undefined;
+    mockApi({ ...routes(), "GET /v1/operator/producers/p2/keys": () => new Promise((resolve) => { release = resolve; }) as never });
+    vi.stubGlobal("fetch", ((original) => vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/operator/producers/p2/keys") return new Promise<Response>((resolve) => { release = () => resolve(new Response("[]")); });
+      return original(path, init);
+    }))(globalThis.fetch));
+    renderRoute("/producers");
+    await userEvent.click(await screen.findByText("speedtest"));
+    expect(await screen.findByText("aaaaaaaa")).toBeInTheDocument();
+    await userEvent.click(screen.getByText("crawler"));
+    expect(screen.queryByText("aaaaaaaa")).toBeNull();
+    release([]);
+    expect(await screen.findByText("No keys")).toBeInTheDocument();
+  });
+
   it("issues a key from the hint under the key list", async () => {
     mockApi({ ...routes(), "POST /v1/operator/producers/p1/keys": { ...keys[0], api_key: "jtn_hint" } });
     renderRoute("/producers");

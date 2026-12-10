@@ -19,7 +19,6 @@ var (
 	ErrWeakPassword       = errors.New("password must be 12 to 256 characters")
 	ErrInvalidUsername    = errors.New("username must be 3-64 lowercase letters, digits, dot, dash or underscore")
 	ErrNotFound           = errors.New("user not found")
-	ErrDuplicate          = errors.New("user already exists")
 )
 
 // LockedError means too many failed attempts; the account refuses every password until the wait ends.
@@ -54,8 +53,9 @@ type Account struct {
 // Store persists accounts and sessions. Time decisions (lock end, expiry) are made by the database clock.
 type Store interface {
 	AccountByName(ctx context.Context, username string) (Account, error)
-	CountUsers(ctx context.Context) (int, error)
-	CreateUser(ctx context.Context, username, passwordHash string) (User, error)
+	HasUsers(ctx context.Context) (bool, error)
+	// CreateFirstUser inserts the account only while the table is empty, serialised across replicas.
+	CreateFirstUser(ctx context.Context, username, passwordHash string) (created bool, err error)
 	// Throttle returns the whole seconds a sign-in for username must wait, or zero.
 	Throttle(ctx context.Context, username string) (int, error)
 	RecordFailure(ctx context.Context, username string) error
@@ -64,7 +64,8 @@ type Store interface {
 	CreateSession(ctx context.Context, userID, passwordHash string, tokenHash [32]byte, ttl time.Duration) error
 	SessionUser(ctx context.Context, tokenHash [32]byte, ttl time.Duration) (User, error)
 	DeleteSession(ctx context.Context, tokenHash [32]byte) error
-	SetPassword(ctx context.Context, userID, passwordHash string, keep [32]byte) error
+	// SetPassword replaces oldHash by newHash and ends the other sessions; ErrNotFound when oldHash is no longer current.
+	SetPassword(ctx context.Context, userID, oldHash, newHash string, keep [32]byte) error
 }
 
 // Service owns sign-in, sessions and password rules.
@@ -129,10 +130,12 @@ func (s *Service) failed(ctx context.Context, username string) error {
 	return ErrInvalidCredentials
 }
 
+// normalizeUsername lower-cases, drops what PostgreSQL text cannot hold (invalid UTF-8, NUL) and cuts at 64
+// characters, never inside one, so the throttle key is always storable.
 func normalizeUsername(username string) string {
-	username = strings.ToLower(strings.TrimSpace(username))
-	if len(username) > 64 {
-		return username[:64]
+	username = strings.ToLower(strings.TrimSpace(strings.ReplaceAll(strings.ToValidUTF8(username, ""), "\x00", "")))
+	if runes := []rune(username); len(runes) > 64 {
+		return string(runes[:64])
 	}
 	return username
 }
@@ -169,13 +172,20 @@ func (s *Service) ChangePassword(ctx context.Context, user User, token, current,
 	if err != nil {
 		return err
 	}
-	return s.store.SetPassword(ctx, user.ID, hash, hashToken(token))
+	if err := s.store.SetPassword(ctx, user.ID, account.PasswordHash, hash, hashToken(token)); err != nil {
+		if errors.Is(err, ErrNotFound) { // another change replaced the password this one was checked against
+			return ErrInvalidCredentials
+		}
+		return err
+	}
+	return nil
 }
 
-// EnsureInitialUser creates the first account when none exists; it reports whether it created one.
+// EnsureInitialUser creates the first account when none exists; it reports whether it created one. Inputs are only
+// checked while the table is empty, so a stale bootstrap variable never stops a service that already has users.
 func (s *Service) EnsureInitialUser(ctx context.Context, username, password string) (bool, error) {
-	count, err := s.store.CountUsers(ctx)
-	if err != nil || count > 0 {
+	has, err := s.store.HasUsers(ctx)
+	if err != nil || has {
 		return false, err
 	}
 	username = strings.ToLower(strings.TrimSpace(username))
@@ -189,11 +199,5 @@ func (s *Service) EnsureInitialUser(ctx context.Context, username, password stri
 	if err != nil {
 		return false, err
 	}
-	if _, err := s.store.CreateUser(ctx, username, hash); err != nil {
-		if errors.Is(err, ErrDuplicate) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
+	return s.store.CreateFirstUser(ctx, username, hash)
 }

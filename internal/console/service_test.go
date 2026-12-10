@@ -20,7 +20,9 @@ type fakeStore struct {
 	cleared    bool
 	passwords  map[string]string
 	keptHash   [32]byte
+	oldHash    string
 	createErr  error
+	lostRace   bool
 	countErr   error
 	lookupErr  error
 	failureErr error
@@ -43,14 +45,17 @@ func (f *fakeStore) AccountByName(_ context.Context, username string) (Account, 
 	}
 	return account, nil
 }
-func (f *fakeStore) CountUsers(context.Context) (int, error) { return f.users, f.countErr }
-func (f *fakeStore) CreateUser(_ context.Context, username, hash string) (User, error) {
+func (f *fakeStore) HasUsers(context.Context) (bool, error) { return f.users > 0, f.countErr }
+func (f *fakeStore) CreateFirstUser(_ context.Context, username, hash string) (bool, error) {
 	if f.createErr != nil {
-		return User{}, f.createErr
+		return false, f.createErr
+	}
+	if f.users > 0 || f.lostRace {
+		return false, nil
 	}
 	f.users++
 	f.accounts[username] = Account{User: User{ID: "id-" + username, Username: username}, PasswordHash: hash}
-	return User{ID: "id-" + username, Username: username}, nil
+	return true, nil
 }
 func (f *fakeStore) Throttle(context.Context, string) (int, error) { return f.wait, f.waitErr }
 func (f *fakeStore) RecordFailure(_ context.Context, username string) error {
@@ -76,7 +81,8 @@ func (f *fakeStore) DeleteSession(_ context.Context, hash [32]byte) error {
 	delete(f.sessions, hash)
 	return nil
 }
-func (f *fakeStore) SetPassword(_ context.Context, userID, hash string, keep [32]byte) error {
+func (f *fakeStore) SetPassword(_ context.Context, userID, oldHash, hash string, keep [32]byte) error {
+	f.oldHash = oldHash
 	f.passwords[userID] = hash
 	f.keptHash = keep
 	return f.setErr
@@ -166,6 +172,20 @@ func TestLongUsernamesAreCutBeforeTheyAreCounted(t *testing.T) {
 	}
 }
 
+func TestUsernamesAreStorableBeforeTheyAreCounted(t *testing.T) {
+	cases := map[string]string{
+		strings.Repeat("a", 63) + "é" + "x": strings.Repeat("a", 63) + "é",
+		"a\x00b":                            "ab",
+		"bad\xffbyte":                       "badbyte",
+		"  MiXed  ":                         "mixed",
+	}
+	for in, want := range cases {
+		if got := normalizeUsername(in); got != want {
+			t.Errorf("normalizeUsername(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestSignInThatRacesAPasswordChangeIsRefused(t *testing.T) {
 	service, store := seeded(t)
 	store.sessionErr = ErrNotFound
@@ -244,11 +264,23 @@ func TestChangePassword(t *testing.T) {
 	if err := service.ChangePassword(ctx, user, "t", "a long enough password", "another long password"); err != nil {
 		t.Fatal(err)
 	}
+	if store.oldHash != store.accounts["admin"].PasswordHash {
+		t.Fatal("the change was not made conditional on the password that was verified")
+	}
 	if store.keptHash != hashToken("t") || !verifyPassword(store.passwords["id-admin"], "another long password") {
 		t.Fatal("password or kept session not stored")
 	}
-	service.random = failedReader{}
 	store.accounts["admin"] = Account{User: user, PasswordHash: store.passwords["id-admin"]}
+	store.setErr = ErrNotFound
+	if err := service.ChangePassword(ctx, user, "t", "another long password", "third long password"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("a change that lost the race must be refused: %v", err)
+	}
+	store.setErr = errors.New("db down")
+	if err := service.ChangePassword(ctx, user, "t", "another long password", "third long password"); err == nil || errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("store failure hidden: %v", err)
+	}
+	store.setErr = nil
+	service.random = failedReader{}
 	if err := service.ChangePassword(ctx, user, "t", "another long password", "third long password"); err == nil {
 		t.Fatal("entropy failure ignored")
 	}
@@ -276,10 +308,11 @@ func TestEnsureInitialUser(t *testing.T) {
 		t.Fatal("entropy failure ignored")
 	}
 	service.random = failedOrReal()
-	store.createErr = ErrDuplicate
+	store.lostRace = true
 	if created, err := service.EnsureInitialUser(ctx, "admin", "a long enough password"); err != nil || created {
 		t.Fatalf("race with another replica: %v %v", created, err)
 	}
+	store.lostRace = false
 	store.createErr = errors.New("db down")
 	if _, err := service.EnsureInitialUser(ctx, "admin", "a long enough password"); err == nil {
 		t.Fatal("create failure ignored")

@@ -131,7 +131,7 @@ export function ProducersPage() {
                 <Tab value="grants" label="Grants" />
                 <Tab value="retention" label="Retention" />
               </Tabs>
-              {tab === "keys" && <KeysTab producer={selected} reloadToken={keysVersion} onIssue={() => setIssuing(true)} onChanged={resource.reload} />}
+              {tab === "keys" && <KeysTab key={selected.id} producer={selected} reloadToken={keysVersion} onIssue={() => setIssuing(true)} onChanged={resource.reload} />}
               {tab === "grants" && <GrantsTab producer={selected} />}
               {tab === "retention" && <RetentionTab key={selected.id} producer={selected} onSaved={resource.reload} />}
             </Paper>

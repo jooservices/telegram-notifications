@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api } from "../api/endpoints";
-import { sessionExpired } from "../api/client";
+import { ApiError, sessionExpired } from "../api/client";
 import type { User } from "../api/types";
 import { Loading } from "../components/States";
 
@@ -29,8 +29,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => { controller.abort(); window.removeEventListener(sessionExpired, expired); };
   }, []);
   const login = useCallback(async (username: string, password: string) => setUser(await api.login(username, password)), []);
-  // An expired session makes the call fail; the person still leaves, so the screen never stays signed in.
-  const logout = useCallback(async () => { await api.logout().catch(() => undefined); setUser(null); }, []);
+  // The person leaves only once the server confirms the session ended; a 401 means it already had. Any other failure
+  // is raised so the screen keeps the person signed in, as the cookie still is.
+  const logout = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 401)) throw e;
+    }
+    setUser(null);
+  }, []);
   const value = useMemo(() => ({ user, login, logout }), [user, login, logout]);
   if (!checked) return <Loading />;
   return <Context.Provider value={value}>{children}</Context.Provider>;

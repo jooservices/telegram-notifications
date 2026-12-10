@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,18 +57,18 @@ func TestUsersFailuresLockAndSessions(t *testing.T) {
 	if _, err := store.AccountByName(ctx, "admin"); !errors.Is(err, console.ErrNotFound) {
 		t.Fatalf("unknown user: %v", err)
 	}
-	user, err := store.CreateUser(ctx, "admin", "hash-1")
-	if err != nil || user.Username != "admin" {
-		t.Fatalf("create: %+v %v", user, err)
+	if has, err := store.HasUsers(ctx); err != nil || has {
+		t.Fatalf("empty table: %v %v", has, err)
 	}
-	if _, err := store.CreateUser(ctx, "admin", "hash-2"); !errors.Is(err, console.ErrDuplicate) {
-		t.Fatalf("duplicate user: %v", err)
+	if created, err := store.CreateFirstUser(ctx, "admin", "hash-1"); err != nil || !created {
+		t.Fatalf("create: %v %v", created, err)
 	}
-	if _, err := store.CreateUser(ctx, "Bad Name", "hash"); err == nil {
-		t.Fatal("database accepted a malformed username")
+	user := seededUser(t, store)
+	if created, err := store.CreateFirstUser(ctx, "other", "hash-2"); err != nil || created {
+		t.Fatalf("a second first user was created: %v %v", created, err)
 	}
-	if count, err := store.CountUsers(ctx); err != nil || count != 1 {
-		t.Fatalf("count: %d %v", count, err)
+	if has, err := store.HasUsers(ctx); err != nil || !has {
+		t.Fatalf("has users: %v %v", has, err)
 	}
 	for i := 1; i < console.MaxFailures; i++ {
 		if err := store.RecordFailure(ctx, "admin"); err != nil {
@@ -152,7 +154,7 @@ func TestUsersFailuresLockAndSessions(t *testing.T) {
 	if err := store.CreateSession(ctx, user.ID, "stale-hash", [32]byte{7}, time.Hour); !errors.Is(err, console.ErrNotFound) {
 		t.Fatalf("a session for a replaced password was stored: %v", err)
 	}
-	if err := store.SetPassword(ctx, user.ID, "hash-new", first); err != nil {
+	if err := store.SetPassword(ctx, user.ID, "hash-1", "hash-new", first); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.SessionUser(ctx, third, time.Hour); !errors.Is(err, console.ErrNotFound) {
@@ -160,6 +162,12 @@ func TestUsersFailuresLockAndSessions(t *testing.T) {
 	}
 	if _, err := store.SessionUser(ctx, first, time.Hour); err != nil {
 		t.Fatalf("kept session ended: %v", err)
+	}
+	if err := store.SetPassword(ctx, user.ID, "hash-1", "hash-again", first); !errors.Is(err, console.ErrNotFound) {
+		t.Fatalf("a change authorised against a replaced password was applied: %v", err)
+	}
+	if account, _ := store.AccountByName(ctx, "admin"); account.PasswordHash != "hash-new" {
+		t.Fatalf("stale change overwrote the password: %q", account.PasswordHash)
 	}
 	if err := store.DeleteSession(ctx, first); err != nil {
 		t.Fatal(err)
@@ -172,20 +180,21 @@ func TestUsersFailuresLockAndSessions(t *testing.T) {
 func TestStoreFailures(t *testing.T) {
 	store, pool := isolated(t)
 	ctx := context.Background()
-	user, _ := store.CreateUser(ctx, "admin", "hash")
+	_, _ = store.CreateFirstUser(ctx, "admin", "hash")
+	user := seededUser(t, store)
 	if _, err := pool.Exec(ctx, `DROP TABLE console_sessions`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.CreateSession(ctx, user.ID, "hash", [32]byte{1}, time.Hour); err == nil {
 		t.Fatal("session created without its table")
 	}
-	if err := store.SetPassword(ctx, user.ID, "new", [32]byte{1}); err == nil {
+	if err := store.SetPassword(ctx, user.ID, "hash", "new", [32]byte{1}); err == nil {
 		t.Fatal("password changed although sessions could not be ended")
 	}
 	if _, err := pool.Exec(ctx, `ALTER TABLE console_users RENAME COLUMN password_hash TO secret`); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SetPassword(ctx, user.ID, "new", [32]byte{1}); err == nil {
+	if err := store.SetPassword(ctx, user.ID, "hash", "new", [32]byte{1}); err == nil {
 		t.Fatal("password changed in a broken user table")
 	}
 	if _, err := pool.Exec(ctx, `ALTER TABLE console_users RENAME COLUMN secret TO password_hash`); err != nil {
@@ -201,11 +210,11 @@ func TestStoreFailures(t *testing.T) {
 	if _, err := store.AccountByName(ctx, "admin"); err == nil {
 		t.Fatal("closed pool: account")
 	}
-	if _, err := store.CountUsers(ctx); err == nil {
-		t.Fatal("closed pool: count")
+	if _, err := store.HasUsers(ctx); err == nil {
+		t.Fatal("closed pool: has users")
 	}
-	if _, err := store.CreateUser(ctx, "other", "h"); err == nil || errors.Is(err, console.ErrDuplicate) {
-		t.Fatalf("closed pool: create %v", err)
+	if _, err := store.CreateFirstUser(ctx, "other", "h"); err == nil {
+		t.Fatal("closed pool: create")
 	}
 	if err := store.RecordFailure(ctx, "admin"); err == nil {
 		t.Fatal("closed pool: failure")
@@ -222,7 +231,45 @@ func TestStoreFailures(t *testing.T) {
 	if err := store.DeleteSession(ctx, [32]byte{1}); err == nil {
 		t.Fatal("closed pool: delete")
 	}
-	if err := store.SetPassword(ctx, user.ID, "x", [32]byte{1}); err == nil {
+	if err := store.SetPassword(ctx, user.ID, "hash", "x", [32]byte{1}); err == nil {
 		t.Fatal("closed pool: set password")
+	}
+}
+
+func seededUser(t *testing.T, store *Store) console.User {
+	t.Helper()
+	account, err := store.AccountByName(context.Background(), "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return account.User
+}
+
+func TestFirstUserIsCreatedOnceWhateverTheReplicasDo(t *testing.T) {
+	store, pool := isolated(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	var created atomic.Int32
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, err := store.CreateFirstUser(ctx, fmt.Sprintf("admin%d", i), "hash"); err == nil && ok {
+				created.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	var rows int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM console_users`).Scan(&rows)
+	if created.Load() != 1 || rows != 1 {
+		t.Fatalf("created=%d rows=%d, want exactly one", created.Load(), rows)
+	}
+}
+
+func TestFirstUserRefusesAMalformedUsernameOnAnEmptyTable(t *testing.T) {
+	store, _ := isolated(t)
+	if _, err := store.CreateFirstUser(context.Background(), "Bad Name", "hash"); err == nil {
+		t.Fatal("database accepted a malformed username")
 	}
 }

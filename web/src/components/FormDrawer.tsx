@@ -40,7 +40,7 @@ export function FormDrawer({ open, title, description, submitLabel, onSubmit, on
         <Stack gap={2}>
           <Typography variant="h6">{title}</Typography>
           {description && <Typography color="text.secondary">{description}</Typography>}
-          {children}
+          <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}><Stack gap={2}>{children}</Stack></fieldset>
           {error && <Alert severity="error">{error}</Alert>}
           <Stack direction="row" justifyContent="flex-end" gap={1}>
             <Button onClick={close} disabled={busy}>Cancel</Button>

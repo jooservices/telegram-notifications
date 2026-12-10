@@ -767,7 +767,7 @@ components:
           description: Operator credential fingerprint or worker identity; never a credential.
         target_type:
           type: string
-          enum: [producer, grant, bot, destination, notification]
+          enum: [producer, producer_key, limit_defaults, grant, bot, destination, notification]
         target_id:
           type: string
           format: uuid

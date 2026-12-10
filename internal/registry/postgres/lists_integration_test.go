@@ -101,3 +101,22 @@ func TestMigrationKeepsExistingProducerKeysWorking(t *testing.T) {
 		t.Fatalf("legacy key was not carried over exactly once: %d %v", keys, err)
 	}
 }
+
+func TestReadinessNeedsEveryTableTheServiceUses(t *testing.T) {
+	ctx := context.Background()
+	for _, table := range []string{"notification_rate_limits", "producer_keys", "producer_limit_defaults", "producer_limits", "producer_rate_state", "console_users", "console_sessions", "console_login_failures"} {
+		store, pool := isolatedStore(t)
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Ping(ctx); err != nil {
+			t.Fatalf("a complete schema must be ready: %v", err)
+		}
+		if _, err := pool.Exec(ctx, "DROP TABLE "+table+" CASCADE"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Ping(ctx); err == nil {
+			t.Fatalf("readiness ignored the missing table %s", table)
+		}
+	}
+}

@@ -7,6 +7,14 @@ export class ApiError extends Error {
 
 export const sessionExpired = "console:session-expired";
 
+// A 401 ends the session everywhere except where it only means a wrong password: sign-in, and a password change
+// whose current password was wrong. The server answers "sign-in required" when the session itself is gone.
+function endsSession(path: string, message: string): boolean {
+  if (path === "/v1/auth/login") return false;
+  if (path === "/v1/auth/password") return message === "sign-in required";
+  return !path.startsWith("/v1/auth/");
+}
+
 export async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { "X-Requested-With": "jootn-console" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -26,7 +34,7 @@ export async function request<T>(method: string, path: string, body?: unknown, s
   }
   if (!response.ok) {
     const message = typeof data === "object" && data !== null && "error" in data ? String((data as { error: unknown }).error) : `Request failed (${response.status})`;
-    if (response.status === 401 && !path.startsWith("/v1/auth/")) window.dispatchEvent(new Event(sessionExpired));
+    if (response.status === 401 && endsSession(path, message)) window.dispatchEvent(new Event(sessionExpired));
     const retry = response.headers.get("Retry-After");
     throw new ApiError(response.status, message, retry ? Number(retry) : undefined);
   }

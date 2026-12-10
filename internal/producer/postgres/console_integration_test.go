@@ -400,3 +400,24 @@ func TestRevokeIsAtomicWithClearingTheLegacyColumn(t *testing.T) {
 		t.Fatalf("a failed revoke must leave the key active: %q %v", status, err)
 	}
 }
+
+func TestUsageDayStoredWithTheCountItWasJudgedAgainst(t *testing.T) {
+	store, pool, _, destination, _ := fixture(t)
+	ctx := context.Background()
+	if _, err := store.Submit(ctx, testSubmission(destination.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE producer_rate_state SET usage_day=(clock_timestamp() AT TIME ZONE 'utc')::date-1, usage_count=9999`); err != nil {
+		t.Fatal(err)
+	}
+	request := testSubmission(destination.ID)
+	request.IdempotencyKey = "next-day-1"
+	if _, err := store.Submit(ctx, request); err != nil {
+		t.Fatalf("a new day must start from zero: %v", err)
+	}
+	var count int
+	var current bool
+	if err := pool.QueryRow(ctx, `SELECT usage_count, usage_day=(clock_timestamp() AT TIME ZONE 'utc')::date FROM producer_rate_state`).Scan(&count, &current); err != nil || count != 1 || !current {
+		t.Fatalf("stored count=%d current day=%v err=%v", count, current, err)
+	}
+}
